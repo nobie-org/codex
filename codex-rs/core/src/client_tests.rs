@@ -287,6 +287,77 @@ fn test_session_telemetry() -> SessionTelemetry {
     )
 }
 
+#[tokio::test]
+async fn trace_request_excludes_bootstrap_identity_for_responses_and_responses_lite() {
+    const CANARY: &str = "bootstrap-trace-secret-canary";
+    let client = test_model_client(SessionSource::Cli);
+    let client_setup = client
+        .current_client_setup()
+        .await
+        .expect("test client setup");
+    let responses_metadata = test_responses_metadata_for_client(
+        &client,
+        /*turn_id*/ None,
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let prompt = Prompt {
+        input: vec![ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: "hello".to_string(),
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        }],
+        base_instructions: BaseInstructions {
+            text: format!(
+                "ordinary\n\n<blob-bootstrap-identity-v1>\n{CANARY}\n</blob-bootstrap-identity-v1>"
+            ),
+        },
+        trace_base_instructions: Some(BaseInstructions {
+            text: "ordinary".to_string(),
+        }),
+        ..Default::default()
+    };
+
+    for use_responses_lite in [false, true] {
+        let mut model_info = test_model_info();
+        model_info.use_responses_lite = use_responses_lite;
+        let provider_request = client
+            .build_responses_request(
+                &client_setup.api_provider,
+                &prompt,
+                &model_info,
+                /*effort*/ None,
+                codex_protocol::config_types::ReasoningSummary::Auto,
+                /*service_tier*/ None,
+                &responses_metadata,
+            )
+            .expect("provider request");
+        let trace_request = client
+            .build_trace_responses_request(
+                &client_setup.api_provider,
+                &prompt,
+                &model_info,
+                /*effort*/ None,
+                codex_protocol::config_types::ReasoningSummary::Auto,
+                /*service_tier*/ None,
+                &responses_metadata,
+            )
+            .expect("trace request")
+            .expect("trace override");
+
+        let provider_json = serde_json::to_string(&provider_request).expect("provider JSON");
+        let trace_json = serde_json::to_string(&trace_request).expect("trace JSON");
+        assert!(provider_json.contains(CANARY));
+        assert!(!trace_json.contains(CANARY));
+        assert!(trace_json.contains("ordinary"));
+    }
+}
+
 #[test]
 fn ultra_reasoning_uses_max_for_requests() {
     assert_eq!(

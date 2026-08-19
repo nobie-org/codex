@@ -21,7 +21,6 @@ const CODEX_TUI_CLIENT_NAME: &str = "codex-tui";
 const THREAD_ROLLBACK_DEPRECATION_SUMMARY: &str =
     "thread/rollback is deprecated and will be removed soon";
 const BOOTSTRAP_IDENTITY_OPERATION_ID_MAX_BYTES: usize = 128;
-const BOOTSTRAP_IDENTITY_ENVELOPE_MAX_BYTES: usize = 8192;
 
 struct ThreadListFilters {
     model_providers: Option<Vec<String>>,
@@ -508,14 +507,12 @@ impl ThreadRequestProcessor {
                 "operationId must contain 1 to 128 printable ASCII bytes",
             ));
         }
-        if params.envelope.is_empty()
-            || params.envelope.len() > BOOTSTRAP_IDENTITY_ENVELOPE_MAX_BYTES
-            || params.envelope.contains('\0')
-        {
-            return Err(invalid_request(
-                "envelope must contain 1 to 8192 UTF-8 bytes and no NUL character",
-            ));
-        }
+        let envelope = codex_core::BootstrapIdentityEnvelope::try_from(params.envelope.clone())
+            .map_err(|_| {
+                invalid_request(
+                    "envelope must contain 1 to 8192 UTF-8 bytes, no NUL character, and no bootstrap-identity closing marker",
+                )
+            })?;
 
         let thread_id = ThreadId::from_string(&params.thread_id)
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
@@ -527,11 +524,12 @@ impl ThreadRequestProcessor {
         {
             return Err(invalid_request(format!("thread {thread_id} is unloading")));
         }
-        let conversation = self
+        let live_thread = self
             .thread_manager
-            .get_thread(thread_id)
+            .lock_live_thread(thread_id)
             .await
             .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
+        let conversation = Arc::clone(live_thread.thread());
         let thread_state = self
             .thread_state_manager
             .thread_state_if_present(thread_id)
@@ -552,7 +550,7 @@ impl ThreadRequestProcessor {
                 requesting_connection_id: request_id.connection_id,
                 expected_listener_generation,
                 expected_thread: Arc::clone(&conversation),
-                envelope: params.envelope,
+                envelope,
                 completion_tx,
             })
             .map_err(|_| invalid_request(format!("thread listener is closed: {thread_id}")))?;

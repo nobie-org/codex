@@ -601,6 +601,15 @@ impl ModelClient {
             RequestRouteTelemetry::for_endpoint(RESPONSES_COMPACT_ENDPOINT),
             self.state.auth_env_telemetry.clone(),
         );
+        let mut trace_request = self.build_trace_responses_request(
+            &client_setup.api_provider,
+            prompt,
+            model_info,
+            settings.effort.clone(),
+            settings.summary,
+            settings.service_tier.clone(),
+            responses_metadata,
+        )?;
         let request = self.build_responses_request(
             &client_setup.api_provider,
             prompt,
@@ -623,6 +632,9 @@ impl ModelClient {
             ..
         } = request;
         self.prepare_response_items_for_request(&mut input);
+        if let Some(trace_request) = &mut trace_request {
+            self.prepare_response_items_for_request(&mut trace_request.input);
+        }
         let payload = ApiCompactionInput {
             model: &model,
             input: &input,
@@ -634,6 +646,17 @@ impl ModelClient {
             prompt_cache_key: prompt_cache_key.as_deref(),
             text,
         };
+        let trace_payload = trace_request.as_ref().map(|request| ApiCompactionInput {
+            model: &request.model,
+            input: &request.input,
+            instructions: &request.instructions,
+            tools: request.tools.clone(),
+            parallel_tool_calls: request.parallel_tool_calls,
+            reasoning: request.reasoning.clone(),
+            service_tier: request.service_tier.as_deref(),
+            prompt_cache_key: request.prompt_cache_key.as_deref(),
+            text: request.text.clone(),
+        });
 
         let mut extra_headers = ApiHeaderMap::new();
         if let Ok(header_value) = HeaderValue::from_str(&responses_metadata.installation_id) {
@@ -660,7 +683,8 @@ impl ModelClient {
         let client =
             ApiCompactClient::new(transport, client_setup.api_provider, client_setup.api_auth)
                 .with_telemetry(Some(request_telemetry));
-        let trace_attempt = compaction_trace.start_attempt(&payload);
+        let trace_attempt =
+            compaction_trace.start_attempt(trace_payload.as_ref().unwrap_or(&payload));
         let result = client
             .compact_input(
                 &payload,
@@ -959,6 +983,35 @@ impl ModelClient {
             client_metadata: Some(responses_metadata.client_metadata()),
         };
         Ok(request)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_trace_responses_request(
+        &self,
+        provider: &codex_api::Provider,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+        effort: Option<ReasoningEffortConfig>,
+        summary: ReasoningSummaryConfig,
+        service_tier: Option<String>,
+        responses_metadata: &CodexResponsesMetadata,
+    ) -> Result<Option<ResponsesApiRequest>> {
+        let Some(trace_base_instructions) = &prompt.trace_base_instructions else {
+            return Ok(None);
+        };
+        let mut trace_prompt = prompt.clone();
+        trace_prompt.base_instructions = trace_base_instructions.clone();
+        trace_prompt.trace_base_instructions = None;
+        self.build_responses_request(
+            provider,
+            &trace_prompt,
+            model_info,
+            effort,
+            summary,
+            service_tier,
+            responses_metadata,
+        )
+        .map(Some)
     }
 
     fn prepare_response_items_for_request(&self, input: &mut [ResponseItem]) {
@@ -1480,13 +1533,26 @@ impl ModelClientSession {
                 service_tier.clone(),
                 responses_metadata,
             )?;
+            let mut trace_request = self.client.build_trace_responses_request(
+                &client_setup.api_provider,
+                prompt,
+                model_info,
+                effort.clone(),
+                summary,
+                service_tier.clone(),
+                responses_metadata,
+            )?;
             self.client
                 .prepare_response_items_for_request(&mut request.input);
+            if let Some(trace_request) = &mut trace_request {
+                self.client
+                    .prepare_response_items_for_request(&mut trace_request.input);
+            }
             let request_session_telemetry =
                 session_telemetry_for_request(session_telemetry, &request);
             let inference_trace_attempt = inference_trace.start_attempt();
             inference_trace_attempt.add_request_headers(&mut options.extra_headers);
-            inference_trace_attempt.record_started(&request);
+            inference_trace_attempt.record_started(trace_request.as_ref().unwrap_or(&request));
             let client = ApiResponsesClient::new(
                 transport,
                 client_setup.api_provider,
@@ -1592,6 +1658,19 @@ impl ModelClientSession {
                 service_tier.clone(),
                 responses_metadata,
             )?;
+            let mut trace_request = self.client.build_trace_responses_request(
+                &client_setup.api_provider,
+                prompt,
+                model_info,
+                effort.clone(),
+                summary,
+                service_tier.clone(),
+                responses_metadata,
+            )?;
+            if let Some(trace_request) = &mut trace_request {
+                self.client
+                    .prepare_response_items_for_request(&mut trace_request.input);
+            }
             let request_session_telemetry = if warmup {
                 // `generate=false` prewarm is connection setup, not an inference request.
                 session_telemetry.clone()
@@ -1653,7 +1732,7 @@ impl ModelClientSession {
                 // The transport can reuse an untraced warmup response id and omit the
                 // already-sent input, but rollout replay needs the logical model-visible
                 // request rather than the compressed websocket delta.
-                inference_trace_attempt.record_started(&request);
+                inference_trace_attempt.record_started(trace_request.as_ref().unwrap_or(&request));
             }
 
             let (previous_response_id, mut incremental_items) = match incremental_request {
@@ -1675,19 +1754,35 @@ impl ModelClientSession {
                 Some(original_item_ids)
             };
             let ws_payload = ResponseCreateWsRequest {
-                previous_response_id,
+                previous_response_id: previous_response_id.clone(),
                 input: incremental_items.as_deref().unwrap_or(&request.input),
                 generate: if warmup { Some(false) } else { None },
                 client_metadata: response_create_client_metadata(
-                    Some(client_metadata),
+                    Some(client_metadata.clone()),
                     request_trace.as_ref(),
                 ),
                 ..ResponseCreateWsRequest::from(&request)
             };
             let mut ws_request = ResponsesWsRequest::ResponseCreate(ws_payload);
             stamp_ws_stream_request_start_ms(&mut ws_request);
+            let trace_ws_request = trace_request.as_ref().map(|trace_request| {
+                let trace_ws_payload = ResponseCreateWsRequest {
+                    previous_response_id,
+                    input: incremental_items.as_deref().unwrap_or(&trace_request.input),
+                    generate: if warmup { Some(false) } else { None },
+                    client_metadata: response_create_client_metadata(
+                        Some(client_metadata.clone()),
+                        request_trace.as_ref(),
+                    ),
+                    ..ResponseCreateWsRequest::from(trace_request)
+                };
+                let mut request = ResponsesWsRequest::ResponseCreate(trace_ws_payload);
+                stamp_ws_stream_request_start_ms(&mut request);
+                request
+            });
             if !previous_response_id_from_untraced_warmup {
-                inference_trace_attempt.record_started(&ws_request);
+                inference_trace_attempt
+                    .record_started(trace_ws_request.as_ref().unwrap_or(&ws_request));
             }
 
             let websocket_connection =

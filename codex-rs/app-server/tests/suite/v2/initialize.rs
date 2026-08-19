@@ -79,6 +79,47 @@ async fn initialize_uses_client_info_name_as_originator() -> Result<()> {
 }
 
 #[tokio::test]
+async fn initialize_omits_bootstrap_identity_capability_without_experimental_api() -> Result<()> {
+    let server = create_mock_responses_server_sequence_unchecked(Vec::new()).await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .disable_feature(Feature::ShellSnapshot)
+        .write(codex_home.path())?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .build()
+        .await?;
+
+    let message = mcp
+        .initialize_with_capabilities(
+            ClientInfo {
+                name: "non_experimental_client".to_string(),
+                title: None,
+                version: "0.1.0".to_string(),
+            },
+            Some(InitializeCapabilities {
+                experimental_api: false,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let encoded = serde_json::to_value(&message)?;
+    assert!(
+        encoded["result"].get("threadBootstrapIdentity").is_none(),
+        "disabled experimental API must not advertise the capability"
+    );
+    let JSONRPCMessage::Response(response) = message else {
+        anyhow::bail!("expected initialize response");
+    };
+    assert_eq!(
+        to_response::<InitializeResponse>(response)?.thread_bootstrap_identity,
+        None
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn initialize_probe_does_not_override_originator() -> Result<()> {
     let responses = Vec::new();
     let server = create_mock_responses_server_sequence_unchecked(responses).await;

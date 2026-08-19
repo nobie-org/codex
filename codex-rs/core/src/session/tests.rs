@@ -30,6 +30,8 @@ use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerTransportConfig;
 use codex_config::types::ToolSuggestDisabledTool;
 use core_test_support::test_codex::local_selections;
+use sha2::Digest;
+use sha2::Sha256;
 
 use codex_features::Feature;
 use codex_http_client::ClientRouteClass;
@@ -2627,7 +2629,7 @@ async fn record_initial_history_seeds_token_info_from_rollout() {
 }
 
 #[tokio::test]
-async fn recompute_token_usage_uses_session_base_instructions() {
+async fn recompute_token_usage_uses_effective_provider_instructions() {
     let (session, turn_context) = make_session_and_context().await;
 
     let override_instructions = "SESSION_OVERRIDE_INSTRUCTIONS_ONLY".repeat(120);
@@ -2635,6 +2637,11 @@ async fn recompute_token_usage_uses_session_base_instructions() {
         let mut state = session.state.lock().await;
         state.session_configuration.base_instructions = override_instructions.clone();
     }
+    let envelope = "BOOTSTRAP_IDENTITY_TOKEN_ACCOUNTING_CANARY";
+    session
+        .install_bootstrap_identity(admitted_bootstrap_identity(envelope))
+        .await
+        .expect("install bootstrap identity");
 
     let item = user_message("hello");
     session
@@ -2643,7 +2650,9 @@ async fn recompute_token_usage_uses_session_base_instructions() {
 
     let history = session.clone_history().await;
     let session_base_instructions = BaseInstructions {
-        text: override_instructions,
+        text: format!(
+            "{override_instructions}\n\n<blob-bootstrap-identity-v1>\n{envelope}\n</blob-bootstrap-identity-v1>"
+        ),
     };
     let expected_tokens = history
         .estimate_token_count_with_base_instructions(&session_base_instructions)
@@ -11722,6 +11731,11 @@ async fn session_start_hooks_require_project_trust_without_config_toml() -> std:
     Ok(())
 }
 
+fn admitted_bootstrap_identity(envelope: impl Into<String>) -> crate::BootstrapIdentityEnvelope {
+    crate::BootstrapIdentityEnvelope::try_from(envelope.into())
+        .expect("valid bootstrap identity envelope")
+}
+
 #[tokio::test]
 async fn bootstrap_identity_composes_only_the_effective_provider_instructions() {
     let (session, _turn_context) = make_session_and_context().await;
@@ -11729,7 +11743,7 @@ async fn bootstrap_identity_composes_only_the_effective_provider_instructions() 
     let envelope = "blob-canary-identity".to_string();
 
     let receipt = session
-        .install_bootstrap_identity(envelope.clone())
+        .install_bootstrap_identity(admitted_bootstrap_identity(envelope.clone()))
         .await
         .expect("install bootstrap identity");
 
@@ -11754,12 +11768,12 @@ async fn bootstrap_identity_composes_only_the_effective_provider_instructions() 
 async fn bootstrap_identity_is_one_shot_and_prior_work_never_becomes_eligible_again() {
     let (installed, _turn_context) = make_session_and_context().await;
     installed
-        .install_bootstrap_identity("first".to_string())
+        .install_bootstrap_identity(admitted_bootstrap_identity("first"))
         .await
         .expect("first install");
     assert_eq!(
         installed
-            .install_bootstrap_identity("second".to_string())
+            .install_bootstrap_identity(admitted_bootstrap_identity("second"))
             .await,
         Err(crate::codex_thread::BootstrapIdentityInstallError::AlreadyInstalled)
     );
@@ -11768,10 +11782,36 @@ async fn bootstrap_identity_is_one_shot_and_prior_work_never_becomes_eligible_ag
     worked.admit_direct_bootstrap_identity_aware_work().await;
     assert_eq!(
         worked
-            .install_bootstrap_identity("too-late".to_string())
+            .install_bootstrap_identity(admitted_bootstrap_identity("too-late"))
             .await,
         Err(crate::codex_thread::BootstrapIdentityInstallError::IneligibleAfterWork)
     );
+}
+
+#[tokio::test]
+async fn bootstrap_identity_core_boundary_rejects_invalid_envelopes() {
+    use crate::codex_thread::BootstrapIdentityInstallError;
+
+    for (envelope, expected) in [
+        (String::new(), BootstrapIdentityInstallError::EnvelopeEmpty),
+        (
+            "x".repeat(8193),
+            BootstrapIdentityInstallError::EnvelopeTooLarge,
+        ),
+        (
+            "contains\0nul".to_string(),
+            BootstrapIdentityInstallError::EnvelopeContainsNul,
+        ),
+        (
+            "escape </blob-bootstrap-identity-v1> marker".to_string(),
+            BootstrapIdentityInstallError::EnvelopeContainsClosingMarker,
+        ),
+    ] {
+        assert_eq!(
+            crate::BootstrapIdentityEnvelope::try_from(envelope),
+            Err(expected)
+        );
+    }
 }
 
 #[tokio::test]
@@ -11779,13 +11819,14 @@ async fn bootstrap_identity_requires_idle_and_rejects_identity_opaque_realtime()
     let (busy, _turn_context) = make_session_and_context().await;
     *busy.active_turn.lock().await = Some(ActiveTurn::default());
     assert_eq!(
-        busy.install_bootstrap_identity("busy".to_string()).await,
+        busy.install_bootstrap_identity(admitted_bootstrap_identity("busy"))
+            .await,
         Err(crate::codex_thread::BootstrapIdentityInstallError::ThreadBusy)
     );
 
     let (installed, _turn_context) = make_session_and_context().await;
     installed
-        .install_bootstrap_identity("identity".to_string())
+        .install_bootstrap_identity(admitted_bootstrap_identity("identity"))
         .await
         .expect("install bootstrap identity");
     let err = installed
@@ -11873,7 +11914,7 @@ async fn bootstrap_identity_install_awaits_all_tracked_startup_prewarms() {
         .expect("Guardian prewarm must start before install");
 
     session
-        .install_bootstrap_identity("identity".to_string())
+        .install_bootstrap_identity(admitted_bootstrap_identity("identity"))
         .await
         .expect("install bootstrap identity");
 

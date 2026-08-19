@@ -160,8 +160,6 @@ use futures::future::Shared;
 use futures::prelude::*;
 use rmcp::model::RequestId;
 use serde_json::Value;
-use sha2::Digest;
-use sha2::Sha256;
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 use tokio::sync::oneshot;
@@ -191,6 +189,7 @@ use crate::config::PermissionProfileSnapshot;
 use crate::config::PermissionProfileState;
 use crate::config::StartedNetworkProxy;
 use crate::config::resolve_web_search_mode_for_turn;
+use crate::context::BootstrapIdentityEnvelope;
 use crate::context_manager::ContextManager;
 use crate::thread_rollout_truncation::initial_history_has_prior_user_turns;
 use codex_config::CONFIG_TOML_FILE;
@@ -412,14 +411,25 @@ pub(crate) struct SessionIo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BootstrapIdentityWorkAdmission {
+    NoNewWork,
     IdentityAware,
     Realtime,
 }
 
-fn bootstrap_identity_work_admission(op: &Op) -> Option<BootstrapIdentityWorkAdmission> {
+fn bootstrap_identity_work_admission(op: &Op) -> BootstrapIdentityWorkAdmission {
     match op {
-        Op::RealtimeConversationStart(_) => Some(BootstrapIdentityWorkAdmission::Realtime),
-        Op::UserInput { .. }
+        Op::Interrupt
+        | Op::CleanBackgroundTerminals
+        | Op::ThreadSettings { .. }
+        | Op::SetThreadMemoryMode { .. }
+        | Op::RealtimeConversationListVoices
+        | Op::Shutdown => BootstrapIdentityWorkAdmission::NoNewWork,
+        Op::RealtimeConversationStart(_) => BootstrapIdentityWorkAdmission::Realtime,
+        Op::RealtimeConversationAudio(_)
+        | Op::RealtimeConversationText(_)
+        | Op::RealtimeConversationSpeech(_)
+        | Op::RealtimeConversationClose
+        | Op::UserInput { .. }
         | Op::InterAgentCommunication { .. }
         | Op::Compact
         | Op::Review { .. }
@@ -433,8 +443,9 @@ fn bootstrap_identity_work_admission(op: &Op) -> Option<BootstrapIdentityWorkAdm
         | Op::DynamicToolResponse { .. }
         | Op::ApproveGuardianDeniedAction { .. }
         | Op::ReloadUserConfig
-        | Op::RefreshMcpServers => Some(BootstrapIdentityWorkAdmission::IdentityAware),
-        _ => None,
+        | Op::RefreshMcpServers => BootstrapIdentityWorkAdmission::IdentityAware,
+        // Op is non-exhaustive. New operations are work until explicitly proven inert.
+        _ => BootstrapIdentityWorkAdmission::IdentityAware,
     }
 }
 
@@ -870,7 +881,7 @@ impl SessionIo {
 
     /// Use sparingly: prefer `submit()` so submission IDs are generated consistently.
     pub(crate) async fn submit_with_id(&self, mut sub: Submission) -> CodexResult<()> {
-        if bootstrap_identity_work_admission(&sub.op).is_some() {
+        if bootstrap_identity_work_admission(&sub.op) != BootstrapIdentityWorkAdmission::NoNewWork {
             let session = self.session.upgrade().ok_or(CodexErr::InternalAgentDied)?;
             session
                 .admit_bootstrap_identity_work_for_op(&sub.op)
@@ -1311,22 +1322,31 @@ impl Session {
     pub(crate) async fn get_effective_base_instructions_for_provider_request(
         &self,
     ) -> BaseInstructions {
+        self.get_provider_request_base_instructions().await.0
+    }
+
+    /// Returns the provider-visible instructions and, only when they differ,
+    /// the ordinary instructions that durable traces are allowed to persist.
+    pub(crate) async fn get_provider_request_base_instructions(
+        &self,
+    ) -> (BaseInstructions, Option<BaseInstructions>) {
         let state = self.state.lock().await;
         let base = &state.session_configuration.base_instructions;
-        let text = match &state.bootstrap_identity {
-            BootstrapIdentityState::Installed { envelope, .. } => {
-                let mut text = String::with_capacity(base.len() + envelope.len() + 76);
+        match &state.bootstrap_identity {
+            BootstrapIdentityState::Installed(envelope) => {
+                let rendered = envelope.render();
+                let mut text = String::with_capacity(base.len() + rendered.len());
                 text.push_str(base);
-                text.push_str("\n\n<blob-bootstrap-identity-v1>\n");
-                text.push_str(envelope);
-                text.push_str("\n</blob-bootstrap-identity-v1>");
-                text
+                text.push_str(&rendered);
+                (
+                    BaseInstructions { text },
+                    Some(BaseInstructions { text: base.clone() }),
+                )
             }
             BootstrapIdentityState::Eligible | BootstrapIdentityState::IneligibleAfterWork => {
-                base.clone()
+                (BaseInstructions { text: base.clone() }, None)
             }
-        };
-        BaseInstructions { text }
+        }
     }
 
     fn admit_bootstrap_identity_work(
@@ -1335,13 +1355,16 @@ impl Session {
     ) -> BoxFuture<'_, CodexResult<()>> {
         Box::pin(async move {
             let mut state = self.state.lock().await;
+            if admission == BootstrapIdentityWorkAdmission::NoNewWork {
+                return Ok(());
+            }
             match &state.bootstrap_identity {
                 BootstrapIdentityState::Eligible => {
                     state.bootstrap_identity = BootstrapIdentityState::IneligibleAfterWork;
                     Ok(())
                 }
                 BootstrapIdentityState::IneligibleAfterWork => Ok(()),
-                BootstrapIdentityState::Installed { .. }
+                BootstrapIdentityState::Installed(_)
                     if admission == BootstrapIdentityWorkAdmission::Realtime =>
                 {
                     Err(CodexErr::InvalidRequest(
@@ -1349,7 +1372,7 @@ impl Session {
                             .to_string(),
                     ))
                 }
-                BootstrapIdentityState::Installed { .. } => Ok(()),
+                BootstrapIdentityState::Installed(_) => Ok(()),
             }
         })
     }
@@ -1359,9 +1382,7 @@ impl Session {
         op: &'a Op,
     ) -> BoxFuture<'a, CodexResult<()>> {
         Box::pin(async move {
-            let Some(admission) = bootstrap_identity_work_admission(op) else {
-                return Ok(());
-            };
+            let admission = bootstrap_identity_work_admission(op);
             self.admit_bootstrap_identity_work(admission).await
         })
     }
@@ -1381,7 +1402,7 @@ impl Session {
     )]
     pub(crate) async fn install_bootstrap_identity(
         &self,
-        envelope: String,
+        envelope: BootstrapIdentityEnvelope,
     ) -> Result<BootstrapIdentityInstallReceipt, BootstrapIdentityInstallError> {
         let mut state = self.state.lock().await;
         match &state.bootstrap_identity {
@@ -1389,7 +1410,7 @@ impl Session {
             BootstrapIdentityState::IneligibleAfterWork => {
                 return Err(BootstrapIdentityInstallError::IneligibleAfterWork);
             }
-            BootstrapIdentityState::Installed { .. } => {
+            BootstrapIdentityState::Installed(_) => {
                 return Err(BootstrapIdentityInstallError::AlreadyInstalled);
             }
         }
@@ -1404,18 +1425,20 @@ impl Session {
 
         let startup_prewarms = state.take_session_startup_prewarms();
         startup_prewarms.abort().await;
+        self.guardian_review_session
+            .discard_sessions_for_bootstrap_install()
+            .await;
         self.services
             .model_client
             .invalidate_cached_websocket_session();
 
-        let digest = format!("{:x}", Sha256::digest(envelope.as_bytes()));
-        state.bootstrap_identity = BootstrapIdentityState::Installed { envelope, digest };
-        let BootstrapIdentityState::Installed { digest, .. } = &state.bootstrap_identity else {
+        state.bootstrap_identity = BootstrapIdentityState::Installed(envelope);
+        let BootstrapIdentityState::Installed(envelope) = &state.bootstrap_identity else {
             unreachable!("bootstrap identity was just installed");
         };
         drop(active_turn);
         Ok(BootstrapIdentityInstallReceipt {
-            envelope_sha256: digest.clone(),
+            envelope_sha256: envelope.sha256().to_string(),
         })
     }
 
@@ -1617,7 +1640,9 @@ impl Session {
             AutoCompactTokenLimitScope::BodyAfterPrefix
         ) {
             let history = self.clone_history().await;
-            let base_instructions = self.get_base_instructions().await;
+            let base_instructions = self
+                .get_effective_base_instructions_for_provider_request()
+                .await;
             history.estimate_token_count_with_base_instructions(&base_instructions)
         } else {
             None
@@ -4004,7 +4029,9 @@ impl Session {
 
     pub(crate) async fn recompute_token_usage(&self, turn_context: &TurnContext) {
         let history = self.clone_history().await;
-        let base_instructions = self.get_base_instructions().await;
+        let base_instructions = self
+            .get_effective_base_instructions_for_provider_request()
+            .await;
         let Some(estimated_total_tokens) =
             history.estimate_token_count_with_base_instructions(&base_instructions)
         else {

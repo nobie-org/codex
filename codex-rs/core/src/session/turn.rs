@@ -1288,6 +1288,7 @@ pub(crate) fn build_prompt(
         tools: router.model_visible_specs(),
         parallel_tool_calls: turn_context.model_info.supports_parallel_tool_calls,
         base_instructions,
+        trace_base_instructions: None,
         output_schema: turn_context.final_output_json_schema.clone(),
         output_schema_strict: !crate::guardian::is_guardian_reviewer_source(
             &turn_context.session_source,
@@ -1318,9 +1319,8 @@ async fn run_sampling_request(
     let turn_context = Arc::clone(&step_context.turn);
     let router = Arc::clone(&step_context.tool_router);
 
-    let base_instructions = sess
-        .get_effective_base_instructions_for_provider_request()
-        .await;
+    let (base_instructions, trace_base_instructions) =
+        sess.get_provider_request_base_instructions().await;
 
     let tool_runtime = ToolCallRuntime::new(
         Arc::clone(&sess),
@@ -1357,7 +1357,8 @@ async fn run_sampling_request(
             router.as_ref(),
             turn_context.as_ref(),
             base_instructions.clone(),
-        );
+        )
+        .with_trace_base_instructions(trace_base_instructions.clone());
         let err = match try_run_sampling_request(
             tool_runtime.clone(),
             Arc::clone(&sess),

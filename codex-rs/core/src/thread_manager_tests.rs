@@ -1,4 +1,6 @@
 use super::*;
+use crate::BootstrapIdentityEnvelope;
+use crate::BootstrapIdentityInstallError;
 use crate::config::test_config;
 use crate::init_state_db;
 use crate::installation_id::INSTALLATION_ID_FILENAME;
@@ -87,6 +89,82 @@ async fn child_session_inherits_client_mcp_extensions() {
                 }),
             ),
         ]))
+    );
+}
+
+#[tokio::test]
+async fn live_thread_guard_serializes_exact_incarnation_against_removal() {
+    let temp_dir = tempdir().expect("tempdir");
+    let mut config = test_config().await;
+    config.codex_home = temp_dir.path().join("codex-home").abs();
+    config.cwd = config.codex_home.abs();
+    std::fs::create_dir_all(&config.codex_home).expect("create codex home");
+    let manager = Arc::new(ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    ));
+    let started = manager
+        .start_thread(StartThreadOptions::new(config))
+        .await
+        .expect("start thread");
+    let guard = manager
+        .lock_live_thread(started.thread_id)
+        .await
+        .expect("lock exact live thread");
+    assert!(Arc::ptr_eq(guard.thread(), &started.thread));
+
+    let removal_manager = Arc::clone(&manager);
+    let thread_id = started.thread_id;
+    let mut removal = tokio::spawn(async move { removal_manager.remove_thread(&thread_id).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut removal)
+            .await
+            .is_err(),
+        "manager removal must wait while the exact incarnation is pinned"
+    );
+
+    drop(guard);
+    let removed = removal
+        .await
+        .expect("removal task")
+        .expect("removed thread");
+    assert!(Arc::ptr_eq(&removed, &started.thread));
+}
+
+#[tokio::test]
+async fn direct_mcp_tool_call_irreversibly_closes_bootstrap_install_window() {
+    let temp_dir = tempdir().expect("tempdir");
+    let mut config = test_config().await;
+    config.codex_home = temp_dir.path().join("codex-home").abs();
+    config.cwd = config.codex_home.abs();
+    std::fs::create_dir_all(&config.codex_home).expect("create codex home");
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+    let started = manager
+        .start_thread(StartThreadOptions::new(config))
+        .await
+        .expect("start thread");
+
+    started
+        .thread
+        .call_mcp_tool("missing-server", "missing-tool", None, None)
+        .await
+        .expect_err("missing MCP tool should fail after admission");
+    assert_eq!(
+        started
+            .thread
+            .install_bootstrap_identity(
+                BootstrapIdentityEnvelope::try_from("too-late".to_string())
+                    .expect("valid envelope"),
+            )
+            .await,
+        Err(BootstrapIdentityInstallError::IneligibleAfterWork)
     );
 }
 

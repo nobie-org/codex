@@ -37,6 +37,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
@@ -678,7 +679,7 @@ pub struct ThreadBootstrapIdentityInstallResponse {
     pub thread_id: String,
     pub operation_id: String,
     pub envelope_sha256: String,
-    pub listener_generation: u64,
+    pub listener_generation: NonZeroU64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

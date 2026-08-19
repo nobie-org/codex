@@ -7,6 +7,7 @@ use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadSettings;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnError;
+use codex_core::BootstrapIdentityEnvelope;
 use codex_core::BootstrapIdentityInstallError;
 use codex_core::BootstrapIdentityInstallReceipt;
 use codex_core::CodexThread;
@@ -24,6 +25,7 @@ use codex_rollout::state_db::StateDbHandle;
 use codex_utils_path_uri::LegacyAppPathString;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
@@ -36,21 +38,15 @@ use tracing::error;
 
 type PendingInterruptQueue = Vec<ConnectionRequestId>;
 
-fn next_listener_generation(current: u64) -> u64 {
-    let next = current.wrapping_add(1);
-    if next == 0 { 1 } else { next }
-}
-
 pub(crate) fn bootstrap_identity_listener_receipt_is_current(
-    listener_generation: u64,
-    expected_listener_generation: u64,
-    current_listener_generation: u64,
+    listener_generation: NonZeroU64,
+    expected_listener_generation: NonZeroU64,
+    current_listener_generation: Option<NonZeroU64>,
     listener_matches: bool,
     thread_matches: bool,
 ) -> bool {
-    listener_generation != 0
-        && expected_listener_generation == listener_generation
-        && current_listener_generation == listener_generation
+    expected_listener_generation == listener_generation
+        && current_listener_generation == Some(listener_generation)
         && listener_matches
         && thread_matches
 }
@@ -101,9 +97,9 @@ pub(crate) enum ThreadListenerCommand {
     },
     InstallBootstrapIdentity {
         requesting_connection_id: ConnectionId,
-        expected_listener_generation: u64,
+        expected_listener_generation: NonZeroU64,
         expected_thread: Arc<CodexThread>,
-        envelope: String,
+        envelope: BootstrapIdentityEnvelope,
         completion_tx: oneshot::Sender<
             Result<BootstrapIdentityInstallCompletion, BootstrapIdentityListenerError>,
         >,
@@ -112,7 +108,7 @@ pub(crate) enum ThreadListenerCommand {
 
 pub(crate) struct BootstrapIdentityInstallCompletion {
     pub(crate) receipt: BootstrapIdentityInstallReceipt,
-    pub(crate) listener_generation: u64,
+    pub(crate) listener_generation: NonZeroU64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -144,7 +140,7 @@ pub(crate) struct ThreadState {
     pub(crate) last_terminal_turn_id: Option<String>,
     pub(crate) cancel_tx: Option<oneshot::Sender<()>>,
     pub(crate) experimental_raw_events: bool,
-    pub(crate) listener_generation: u64,
+    pub(crate) listener_generation: Option<NonZeroU64>,
     last_thread_settings: Option<ThreadSettings>,
     listener_command_tx: Option<mpsc::UnboundedSender<ThreadListenerCommand>>,
     current_turn_history: ThreadHistoryBuilder,
@@ -166,17 +162,18 @@ impl ThreadState {
         conversation: &Arc<CodexThread>,
         watch_registration: WatchRegistration,
         thread_settings_baseline: ThreadSettings,
-    ) -> (mpsc::UnboundedReceiver<ThreadListenerCommand>, u64) {
+        listener_generation: NonZeroU64,
+    ) -> (mpsc::UnboundedReceiver<ThreadListenerCommand>, NonZeroU64) {
         if let Some(previous) = self.cancel_tx.replace(cancel_tx) {
             let _ = previous.send(());
         }
-        self.listener_generation = next_listener_generation(self.listener_generation);
+        self.listener_generation = Some(listener_generation);
         self.last_thread_settings = Some(thread_settings_baseline);
         let (listener_command_tx, listener_command_rx) = mpsc::unbounded_channel();
         self.listener_command_tx = Some(listener_command_tx);
         self.listener_thread = Some(Arc::downgrade(conversation));
         self.watch_registration = watch_registration;
-        (listener_command_rx, self.listener_generation)
+        (listener_command_rx, listener_generation)
     }
 
     pub(crate) fn clear_listener(&mut self) {
@@ -202,14 +199,11 @@ impl ThreadState {
     pub(crate) fn bootstrap_identity_install_target(
         &self,
         conversation: &Arc<CodexThread>,
-    ) -> Option<(mpsc::UnboundedSender<ThreadListenerCommand>, u64)> {
-        if self.listener_generation == 0
-            || self.cancel_tx.is_none()
-            || !self.listener_matches(conversation)
-        {
+    ) -> Option<(mpsc::UnboundedSender<ThreadListenerCommand>, NonZeroU64)> {
+        if self.cancel_tx.is_none() || !self.listener_matches(conversation) {
             return None;
         }
-        Some((self.listener_command_tx()?, self.listener_generation))
+        Some((self.listener_command_tx()?, self.listener_generation?))
     }
 
     pub(crate) fn active_turn_snapshot(&self) -> Option<Turn> {
@@ -306,32 +300,63 @@ mod tests {
         assert_eq!(results, vec![true, false, true, false]);
     }
 
-    #[test]
-    fn listener_generation_is_nonzero_even_after_wraparound() {
-        assert_eq!(next_listener_generation(0), 1);
-        assert_eq!(next_listener_generation(1), 2);
-        assert_eq!(next_listener_generation(u64::MAX), 1);
+    #[tokio::test]
+    async fn listener_generation_is_process_monotonic_across_thread_state_teardown() {
+        let manager = ThreadStateManager::new();
+        let thread_id = ThreadId::new();
+        let first = manager
+            .allocate_listener_generation()
+            .await
+            .expect("first listener generation");
+        manager.remove_thread_state(thread_id).await;
+        let second = manager
+            .allocate_listener_generation()
+            .await
+            .expect("second listener generation");
+
+        assert_eq!(first.get(), 1);
+        assert_eq!(second.get(), 2);
     }
 
     #[test]
     fn bootstrap_identity_receipt_rejects_every_stale_listener_proof() {
+        let generation_6 = NonZeroU64::new(6).expect("nonzero");
+        let generation_7 = NonZeroU64::new(7).expect("nonzero");
+        let generation_8 = NonZeroU64::new(8).expect("nonzero");
         assert!(bootstrap_identity_listener_receipt_is_current(
-            7, 7, 7, true, true
+            generation_7,
+            generation_7,
+            Some(generation_7),
+            true,
+            true
         ));
         assert!(!bootstrap_identity_listener_receipt_is_current(
-            0, 0, 0, true, true
+            generation_7,
+            generation_6,
+            Some(generation_7),
+            true,
+            true
         ));
         assert!(!bootstrap_identity_listener_receipt_is_current(
-            7, 6, 7, true, true
+            generation_7,
+            generation_7,
+            Some(generation_8),
+            true,
+            true
         ));
         assert!(!bootstrap_identity_listener_receipt_is_current(
-            7, 7, 8, true, true
+            generation_7,
+            generation_7,
+            Some(generation_7),
+            false,
+            true
         ));
         assert!(!bootstrap_identity_listener_receipt_is_current(
-            7, 7, 7, false, true
-        ));
-        assert!(!bootstrap_identity_listener_receipt_is_current(
-            7, 7, 7, true, false
+            generation_7,
+            generation_7,
+            Some(generation_7),
+            true,
+            false
         ));
     }
 
@@ -389,11 +414,22 @@ impl ThreadEntry {
     }
 }
 
-#[derive(Default)]
 struct ThreadStateManagerInner {
     live_connections: HashMap<ConnectionId, ConnectionCapabilities>,
     threads: HashMap<ThreadId, ThreadEntry>,
     thread_ids_by_connection: HashMap<ConnectionId, HashSet<ThreadId>>,
+    next_listener_generation: Option<NonZeroU64>,
+}
+
+impl Default for ThreadStateManagerInner {
+    fn default() -> Self {
+        Self {
+            live_connections: HashMap::new(),
+            threads: HashMap::new(),
+            thread_ids_by_connection: HashMap::new(),
+            next_listener_generation: NonZeroU64::new(1),
+        }
+    }
 }
 
 pub(crate) struct StrictThreadSubscriptionGuard {
@@ -417,6 +453,13 @@ pub(crate) struct ThreadStateManager {
 impl ThreadStateManager {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) async fn allocate_listener_generation(&self) -> Option<NonZeroU64> {
+        let mut state = self.state.lock().await;
+        let generation = state.next_listener_generation?;
+        state.next_listener_generation = generation.get().checked_add(1).and_then(NonZeroU64::new);
+        Some(generation)
     }
 
     pub(crate) async fn connection_initialized(
@@ -560,7 +603,7 @@ impl ThreadStateManager {
             let mut thread_state = thread_state.lock().await;
             tracing::debug!(
                 thread_id = %thread_id,
-                listener_generation = thread_state.listener_generation,
+                listener_generation = ?thread_state.listener_generation,
                 had_listener = thread_state.cancel_tx.is_some(),
                 had_active_turn = thread_state.active_turn_snapshot().is_some(),
                 "clearing thread listener during thread-state teardown"
@@ -584,7 +627,7 @@ impl ThreadStateManager {
             let mut thread_state = thread_state.lock().await;
             tracing::debug!(
                 thread_id = %thread_id,
-                listener_generation = thread_state.listener_generation,
+                listener_generation = ?thread_state.listener_generation,
                 had_listener = thread_state.cancel_tx.is_some(),
                 had_active_turn = thread_state.active_turn_snapshot().is_some(),
                 "clearing thread listener during app-server shutdown"

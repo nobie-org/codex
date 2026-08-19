@@ -144,7 +144,7 @@ impl InitializeRequestProcessor {
             codex_home,
             platform_family: std::env::consts::FAMILY.to_string(),
             platform_os: std::env::consts::OS.to_string(),
-            thread_bootstrap_identity: Some(
+            thread_bootstrap_identity: experimental_api_enabled.then_some(
                 codex_app_server_protocol::ThreadBootstrapIdentityCapabilityV1 {
                     protocol_version: 1,
                     max_envelope_bytes: 8192,

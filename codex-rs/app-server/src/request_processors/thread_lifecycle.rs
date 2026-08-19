@@ -241,6 +241,11 @@ pub(super) async fn ensure_listener_task_running(
         .await;
     let thread_settings_baseline =
         thread_settings_from_config_snapshot(&conversation.config_snapshot().await);
+    let listener_generation = listener_task_context
+        .thread_state_manager
+        .allocate_listener_generation()
+        .await
+        .ok_or_else(|| internal_error("thread listener generation space exhausted"))?;
     let (mut listener_command_rx, listener_generation) = {
         let mut thread_state = thread_state.lock().await;
         if thread_state.listener_matches(&conversation) {
@@ -251,6 +256,7 @@ pub(super) async fn ensure_listener_task_running(
             &conversation,
             watch_registration,
             thread_settings_baseline,
+            listener_generation,
         );
         let Some(listener_command_tx) = thread_state.listener_command_tx() else {
             tracing::warn!(
@@ -384,7 +390,7 @@ pub(super) async fn ensure_listener_task_running(
         }
 
         let mut thread_state = thread_state.lock().await;
-        if thread_state.listener_generation == listener_generation {
+        if thread_state.listener_generation == Some(listener_generation) {
             thread_state_manager.unregister_listener_command_tx(conversation_id);
             thread_state.clear_listener();
         }
@@ -460,7 +466,7 @@ pub(super) async fn unload_thread_without_subscribers(
 pub(super) async fn handle_thread_listener_command(
     conversation_id: ThreadId,
     conversation: &Arc<CodexThread>,
-    listener_generation: u64,
+    listener_generation: std::num::NonZeroU64,
     codex_home: &Path,
     thread_state_manager: &ThreadStateManager,
     thread_state: &Arc<Mutex<ThreadState>>,

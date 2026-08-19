@@ -365,6 +365,24 @@ impl GuardianReviewSessionManager {
         }
     }
 
+    /// Discards eager child sessions without cancelling the manager itself, so a later
+    /// post-bootstrap review can lazily create a fresh child from the ordinary base config.
+    pub(crate) async fn discard_sessions_for_bootstrap_install(&self) {
+        let (trunk, ephemeral_reviews) = {
+            let mut state = self.state.lock().await;
+            (
+                state.trunk.take(),
+                std::mem::take(&mut state.ephemeral_reviews),
+            )
+        };
+        if let Some(trunk) = trunk {
+            trunk.shutdown().await;
+        }
+        for review_session in ephemeral_reviews {
+            review_session.shutdown().await;
+        }
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "review session selection and trunk spawning must stay serialized"
@@ -1205,6 +1223,30 @@ mod tests {
                 time_to_first_token_ms,
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_install_discard_shuts_down_actual_child_without_disabling_manager() {
+        let (review_session, _tx_event, rx_sub) = test_review_session().await;
+        let child_cancel_token = review_session.cancel_token.clone();
+        let manager = GuardianReviewSessionManager {
+            state: Arc::new(Mutex::new(GuardianReviewSessionState {
+                trunk: Some(Arc::new(review_session)),
+                ephemeral_reviews: Vec::new(),
+            })),
+            ..Default::default()
+        };
+
+        manager.discard_sessions_for_bootstrap_install().await;
+
+        let submission = rx_sub.recv().await.expect("child shutdown submission");
+        assert!(matches!(submission.op, Op::Shutdown));
+        assert!(child_cancel_token.is_cancelled());
+        assert!(manager.state.lock().await.trunk.is_none());
+        assert!(
+            !manager.cancellation_token.is_cancelled(),
+            "install must preserve the manager for a later lazy child"
+        );
     }
 
     fn turn_aborted_event(turn_id: &str) -> Event {

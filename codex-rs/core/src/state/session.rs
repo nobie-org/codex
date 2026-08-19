@@ -11,6 +11,7 @@ use super::AdditionalContextStore;
 use super::auto_compact_window::AutoCompactWindow;
 use super::auto_compact_window::AutoCompactWindowIds;
 use super::auto_compact_window::AutoCompactWindowSnapshot;
+use crate::context::BootstrapIdentityEnvelope;
 use crate::context_manager::ContextManager;
 use crate::session::PreviousTurnSettings;
 use crate::session::session::SessionConfiguration;
@@ -351,7 +352,7 @@ impl SessionState {
 pub(crate) enum BootstrapIdentityState {
     Eligible,
     IneligibleAfterWork,
-    Installed { envelope: String, digest: String },
+    Installed(BootstrapIdentityEnvelope),
 }
 
 // Sometimes new snapshots don't include credits or plan information.

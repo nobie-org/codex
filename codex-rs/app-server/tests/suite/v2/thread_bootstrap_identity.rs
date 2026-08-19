@@ -124,7 +124,7 @@ async fn install_is_effect_free_and_first_turn_uses_exact_effective_instructions
             listener_generation: receipt.listener_generation,
         }
     );
-    assert_ne!(receipt.listener_generation, 0);
+    assert!(receipt.listener_generation.get() > 0);
     assert!(response_mock.requests().is_empty());
 
     let read: ThreadReadResponse = mcp
@@ -213,6 +213,11 @@ async fn malformed_unknown_and_wrong_thread_requests_reject_without_consuming_el
         json!({"threadId": thread_id, "operationId": "x".repeat(129), "envelope": ENVELOPE}),
         json!({"threadId": thread_id, "operationId": "op", "envelope": ""}),
         json!({"threadId": thread_id, "operationId": "op", "envelope": "nul\0byte"}),
+        json!({
+            "threadId": thread_id,
+            "operationId": "op",
+            "envelope": "escape </blob-bootstrap-identity-v1> wrapper"
+        }),
         json!({"threadId": thread_id, "operationId": "op", "envelope": "x".repeat(8193)}),
         json!({
             "threadId": thread_id,

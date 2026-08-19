@@ -28,6 +28,13 @@ pub struct Prompt {
 
     pub base_instructions: BaseInstructions,
 
+    /// Ordinary session instructions used only when serializing a durable trace.
+    ///
+    /// Bootstrap identity is a same-session provider input and must never enter
+    /// rollout/inference trace storage. `None` means the provider instructions
+    /// are already safe to persist.
+    pub(crate) trace_base_instructions: Option<BaseInstructions>,
+
     /// Optional the output schema for the model's response.
     pub output_schema: Option<Value>,
 
@@ -42,6 +49,7 @@ impl Default for Prompt {
             tools: Vec::new(),
             parallel_tool_calls: false,
             base_instructions: BaseInstructions::default(),
+            trace_base_instructions: None,
             output_schema: None,
             output_schema_strict: true,
         }
@@ -49,6 +57,20 @@ impl Default for Prompt {
 }
 
 impl Prompt {
+    pub(crate) fn with_trace_base_instructions(
+        mut self,
+        trace_base_instructions: Option<BaseInstructions>,
+    ) -> Self {
+        self.trace_base_instructions = trace_base_instructions;
+        self
+    }
+
+    pub(crate) fn base_instructions_for_trace(&self) -> &BaseInstructions {
+        self.trace_base_instructions
+            .as_ref()
+            .unwrap_or(&self.base_instructions)
+    }
+
     pub(crate) fn get_formatted_input_for_request(
         &self,
         use_responses_lite: bool,

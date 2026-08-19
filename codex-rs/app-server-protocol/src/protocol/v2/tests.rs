@@ -109,6 +109,15 @@ fn thread_bootstrap_identity_install_params_are_strict_and_camel_case() {
         .is_err()
     );
     assert!(
+        serde_json::from_value::<ThreadBootstrapIdentityInstallResponse>(json!({
+            "threadId": "0198f0ef-7f84-7e43-bc3b-9cd218724877",
+            "operationId": "blob-bootstrap-1",
+            "envelopeSha256": "f".repeat(64),
+            "listenerGeneration": 0,
+        }))
+        .is_err()
+    );
+    assert!(
         serde_json::from_value::<crate::ThreadBootstrapIdentityCapabilityV1>(json!({
             "protocolVersion": 1,
             "maxEnvelopeBytes": 8192,

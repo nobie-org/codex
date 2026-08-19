@@ -91,6 +91,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio::sync::OwnedRwLockReadGuard;
 use tokio::sync::RwLock;
 use tokio::sync::broadcast;
 use tracing::instrument;
@@ -197,6 +198,20 @@ enum ShutdownOutcome {
 pub struct ThreadManager {
     state: Arc<ThreadManagerState>,
     _test_codex_home_guard: Option<TempCodexHomeGuard>,
+}
+
+/// Pins one exact loaded thread incarnation in the manager until this guard is dropped.
+/// Removal takes the corresponding write lock, so lifecycle teardown cannot detach the
+/// returned thread while a guarded operation is in flight.
+pub struct LiveThreadGuard {
+    thread: Arc<CodexThread>,
+    _threads: OwnedRwLockReadGuard<HashMap<ThreadId, Arc<CodexThread>>>,
+}
+
+impl LiveThreadGuard {
+    pub fn thread(&self) -> &Arc<CodexThread> {
+        &self.thread
+    }
 }
 
 pub struct StartThreadOptions {
@@ -701,6 +716,18 @@ impl ThreadManager {
 
     pub async fn get_thread(&self, thread_id: ThreadId) -> CodexResult<Arc<CodexThread>> {
         self.state.get_thread(thread_id).await
+    }
+
+    pub async fn lock_live_thread(&self, thread_id: ThreadId) -> CodexResult<LiveThreadGuard> {
+        let threads = Arc::clone(&self.state.threads).read_owned().await;
+        let thread = match threads.get(&thread_id) {
+            Some(thread) if !thread.session_source.is_internal() => Arc::clone(thread),
+            Some(_) | None => return Err(CodexErr::ThreadNotFound(thread_id)),
+        };
+        Ok(LiveThreadGuard {
+            thread,
+            _threads: threads,
+        })
     }
 
     /// Updates metadata for loaded and cold threads through one entrypoint.
