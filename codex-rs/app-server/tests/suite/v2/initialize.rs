@@ -59,12 +59,63 @@ async fn initialize_uses_client_info_name_as_originator() -> Result<()> {
         codex_home: response_codex_home,
         platform_family,
         platform_os,
+        thread_bootstrap_identity,
     } = to_response::<InitializeResponse>(response)?;
 
     assert!(user_agent.starts_with("codex_vscode/"));
     assert_eq!(response_codex_home, expected_codex_home);
     assert_eq!(platform_family, std::env::consts::FAMILY);
     assert_eq!(platform_os, std::env::consts::OS);
+    assert_eq!(
+        thread_bootstrap_identity,
+        Some(
+            codex_app_server_protocol::ThreadBootstrapIdentityCapabilityV1 {
+                protocol_version: 1,
+                max_envelope_bytes: 8192,
+            }
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn initialize_omits_bootstrap_identity_capability_without_experimental_api() -> Result<()> {
+    let server = create_mock_responses_server_sequence_unchecked(Vec::new()).await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .disable_feature(Feature::ShellSnapshot)
+        .write(codex_home.path())?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .build()
+        .await?;
+
+    let message = mcp
+        .initialize_with_capabilities(
+            ClientInfo {
+                name: "non_experimental_client".to_string(),
+                title: None,
+                version: "0.1.0".to_string(),
+            },
+            Some(InitializeCapabilities {
+                experimental_api: false,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let encoded = serde_json::to_value(&message)?;
+    assert!(
+        encoded["result"].get("threadBootstrapIdentity").is_none(),
+        "disabled experimental API must not advertise the capability"
+    );
+    let JSONRPCMessage::Response(response) = message else {
+        anyhow::bail!("expected initialize response");
+    };
+    assert_eq!(
+        to_response::<InitializeResponse>(response)?.thread_bootstrap_identity,
+        None
+    );
     Ok(())
 }
 
@@ -171,6 +222,7 @@ async fn initialize_respects_originator_override_env_var() -> Result<()> {
         codex_home: response_codex_home,
         platform_family,
         platform_os,
+        thread_bootstrap_identity: _,
     } = to_response::<InitializeResponse>(response)?;
 
     assert!(user_agent.starts_with("codex_originator_via_env_var/"));

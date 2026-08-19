@@ -67,6 +67,8 @@ impl Session {
             ));
         }
 
+        self.admit_direct_bootstrap_identity_aware_work().await;
+
         let turn_state = {
             let mut active_turn = self.active_turn.lock().await;
             if active_turn.is_some() {

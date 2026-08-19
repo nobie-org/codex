@@ -269,11 +269,14 @@ async fn run_compact_task_inner_impl(
             .clone()
             .for_prompt(&turn_context.model_info.input_modalities);
         let turn_input_len = turn_input.len();
+        let (base_instructions, trace_base_instructions) =
+            sess.get_provider_request_base_instructions().await;
         let prompt = Prompt {
             input: turn_input,
-            base_instructions: sess.get_base_instructions().await,
+            base_instructions,
             ..Default::default()
-        };
+        }
+        .with_trace_base_instructions(trace_base_instructions);
         let attempt_result = drain_to_completed(
             &sess,
             turn_context.as_ref(),

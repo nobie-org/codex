@@ -30,7 +30,8 @@ pub(super) async fn run_remote_compact_attempt(
 ) -> CodexResult<RemoteCompactAttempt> {
     let turn_context = &step_context.turn;
     let mut history = sess.clone_history().await;
-    let base_instructions = sess.get_base_instructions().await;
+    let (base_instructions, trace_base_instructions) =
+        sess.get_provider_request_base_instructions().await;
     let (rewritten_outputs, estimated_deleted_tokens) =
         trim_function_call_history_to_fit_context_window(
             &mut history,
@@ -65,6 +66,7 @@ pub(super) async fn run_remote_compact_attempt(
         tools: tool_router.model_visible_specs(),
         parallel_tool_calls: turn_context.model_info.supports_parallel_tool_calls,
         base_instructions,
+        trace_base_instructions,
         output_schema: None,
         output_schema_strict: true,
     };

@@ -287,6 +287,104 @@ fn test_session_telemetry() -> SessionTelemetry {
     )
 }
 
+#[tokio::test]
+async fn trace_request_excludes_bootstrap_identity_for_responses_and_responses_lite() {
+    const CANARY: &str = "bootstrap-trace-secret-canary";
+    let client = test_model_client(SessionSource::Cli);
+    let client_setup = client
+        .current_client_setup()
+        .await
+        .expect("test client setup");
+    let responses_metadata = test_responses_metadata_for_client(
+        &client,
+        /*turn_id*/ None,
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let prompt = Prompt {
+        input: vec![ResponseItem::Message {
+            id: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: "hello".to_string(),
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        }],
+        base_instructions: BaseInstructions {
+            text: format!(
+                "ordinary\n\n<blob-bootstrap-identity-v1>\n{CANARY}\n</blob-bootstrap-identity-v1>"
+            ),
+        },
+        trace_base_instructions: Some(BaseInstructions {
+            text: "ordinary".to_string(),
+        }),
+        ..Default::default()
+    };
+    assert!(
+        !format!("{prompt:?}").contains(CANARY),
+        "prompt debug output must redact provider instructions"
+    );
+
+    for use_responses_lite in [false, true] {
+        let mut model_info = test_model_info();
+        model_info.use_responses_lite = use_responses_lite;
+        let provider_request = client
+            .build_responses_request(
+                &client_setup.api_provider,
+                &prompt,
+                &model_info,
+                /*effort*/ None,
+                codex_protocol::config_types::ReasoningSummary::Auto,
+                /*service_tier*/ None,
+                &responses_metadata,
+            )
+            .expect("provider request");
+        let trace_request = client
+            .build_trace_responses_request(
+                &client_setup.api_provider,
+                &prompt,
+                &model_info,
+                /*effort*/ None,
+                codex_protocol::config_types::ReasoningSummary::Auto,
+                /*service_tier*/ None,
+                &responses_metadata,
+            )
+            .expect("trace request")
+            .expect("trace override");
+
+        let provider_json = serde_json::to_string(&provider_request).expect("provider JSON");
+        let trace_json = serde_json::to_string(&trace_request).expect("trace JSON");
+        assert!(provider_json.contains(CANARY));
+        assert!(!trace_json.contains(CANARY));
+        assert!(trace_json.contains("ordinary"));
+
+        // This is the exact state retained after the first websocket request and
+        // transferred into ModelClient's cross-turn cache on session drop.
+        let comparison = super::WebsocketRequestComparison::from_redacted_request(&trace_request)
+            .expect("trace-safe websocket request comparison");
+        let mut model_client_session = client.new_session();
+        model_client_session
+            .websocket_session
+            .last_request_comparison = Some(comparison);
+        drop(model_client_session);
+        let cached_debug = {
+            let cached = client
+                .state
+                .cached_websocket_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            format!("{cached:?}")
+        };
+        assert!(
+            !cached_debug.contains(CANARY),
+            "post-request websocket cache/debug leaked identity; lite={use_responses_lite}"
+        );
+        client.invalidate_cached_websocket_session();
+    }
+}
+
 #[test]
 fn ultra_reasoning_uses_max_for_requests() {
     assert_eq!(
@@ -650,6 +748,32 @@ async fn response_stream_records_last_model_feedback_ids() {
         tags.get("last_model_response_id").map(String::as_str),
         Some("\"resp-123\"")
     );
+}
+
+#[tokio::test]
+async fn completed_response_cache_retains_only_item_fingerprints() {
+    const CANARY: &str = "provider-output-cache-canary";
+    let item = output_message("item-1", CANARY);
+    let api_stream = futures::stream::iter([
+        Ok(ResponseEvent::OutputItemDone(item)),
+        Ok(ResponseEvent::Completed {
+            response_id: "resp-123".to_string(),
+            token_usage: None,
+            end_turn: Some(true),
+        }),
+    ]);
+    let (mut stream, last_response_rx) = super::map_response_events(
+        /*upstream_request_id*/ None,
+        api_stream,
+        test_session_telemetry(),
+        InferenceTraceAttempt::disabled(),
+        test_model_provider(),
+    );
+
+    while stream.next().await.is_some() {}
+    let last_response = last_response_rx.await.expect("completed response cache");
+    assert_eq!(last_response.item_sha256.len(), 1);
+    assert!(!format!("{last_response:?}").contains(CANARY));
 }
 
 #[tokio::test]

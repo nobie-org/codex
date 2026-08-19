@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// API request payload for a single model turn
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Prompt {
     /// Conversation context input items.
     pub input: Vec<ResponseItem>,
@@ -28,11 +28,39 @@ pub struct Prompt {
 
     pub base_instructions: BaseInstructions,
 
+    /// Ordinary session instructions used only when serializing a durable trace.
+    ///
+    /// Bootstrap identity is a same-session provider input and must never enter
+    /// rollout/inference trace storage. `None` means the provider instructions
+    /// are already safe to persist.
+    pub(crate) trace_base_instructions: Option<BaseInstructions>,
+
     /// Optional the output schema for the model's response.
     pub output_schema: Option<Value>,
 
     /// Whether the Responses API should strictly validate `output_schema`.
     pub output_schema_strict: bool,
+}
+
+impl std::fmt::Debug for Prompt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Prompt")
+            .field("input_items", &self.input.len())
+            .field("tools", &self.tools.len())
+            .field("parallel_tool_calls", &self.parallel_tool_calls)
+            .field(
+                "base_instructions_bytes",
+                &self.base_instructions.text.len(),
+            )
+            .field(
+                "has_trace_base_instructions",
+                &self.trace_base_instructions.is_some(),
+            )
+            .field("has_output_schema", &self.output_schema.is_some())
+            .field("output_schema_strict", &self.output_schema_strict)
+            .finish()
+    }
 }
 
 impl Default for Prompt {
@@ -42,6 +70,7 @@ impl Default for Prompt {
             tools: Vec::new(),
             parallel_tool_calls: false,
             base_instructions: BaseInstructions::default(),
+            trace_base_instructions: None,
             output_schema: None,
             output_schema_strict: true,
         }
@@ -49,6 +78,20 @@ impl Default for Prompt {
 }
 
 impl Prompt {
+    pub(crate) fn with_trace_base_instructions(
+        mut self,
+        trace_base_instructions: Option<BaseInstructions>,
+    ) -> Self {
+        self.trace_base_instructions = trace_base_instructions;
+        self
+    }
+
+    pub(crate) fn base_instructions_for_trace(&self) -> &BaseInstructions {
+        self.trace_base_instructions
+            .as_ref()
+            .unwrap_or(&self.base_instructions)
+    }
+
     pub(crate) fn get_formatted_input_for_request(
         &self,
         use_responses_lite: bool,

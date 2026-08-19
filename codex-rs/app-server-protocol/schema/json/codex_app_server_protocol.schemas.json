@@ -3187,6 +3187,16 @@
           "description": "Operating system for the running app-server target, for example `\"macos\"`, `\"linux\"`, or `\"windows\"`.",
           "type": "string"
         },
+        "threadBootstrapIdentity": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadBootstrapIdentityCapabilityV1"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "userAgent": {
           "type": "string"
         }
@@ -5995,6 +6005,26 @@
         }
       ],
       "title": "ServerRequest"
+    },
+    "ThreadBootstrapIdentityCapabilityV1": {
+      "additionalProperties": false,
+      "properties": {
+        "maxEnvelopeBytes": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "protocolVersion": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "maxEnvelopeBytes",
+        "protocolVersion"
+      ],
+      "type": "object"
     },
     "ToolRequestUserInputAnswer": {
       "description": "EXPERIMENTAL. Captures a user's answer to a request_user_input question.",

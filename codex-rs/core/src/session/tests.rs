@@ -30,6 +30,8 @@ use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerTransportConfig;
 use codex_config::types::ToolSuggestDisabledTool;
 use core_test_support::test_codex::local_selections;
+use sha2::Digest;
+use sha2::Sha256;
 
 use codex_features::Feature;
 use codex_http_client::ClientRouteClass;
@@ -2627,7 +2629,7 @@ async fn record_initial_history_seeds_token_info_from_rollout() {
 }
 
 #[tokio::test]
-async fn recompute_token_usage_uses_session_base_instructions() {
+async fn recompute_token_usage_uses_effective_provider_instructions() {
     let (session, turn_context) = make_session_and_context().await;
 
     let override_instructions = "SESSION_OVERRIDE_INSTRUCTIONS_ONLY".repeat(120);
@@ -2635,6 +2637,11 @@ async fn recompute_token_usage_uses_session_base_instructions() {
         let mut state = session.state.lock().await;
         state.session_configuration.base_instructions = override_instructions.clone();
     }
+    let envelope = "BOOTSTRAP_IDENTITY_TOKEN_ACCOUNTING_CANARY";
+    session
+        .install_bootstrap_identity(admitted_bootstrap_identity(envelope))
+        .await
+        .expect("install bootstrap identity");
 
     let item = user_message("hello");
     session
@@ -2643,7 +2650,9 @@ async fn recompute_token_usage_uses_session_base_instructions() {
 
     let history = session.clone_history().await;
     let session_base_instructions = BaseInstructions {
-        text: override_instructions,
+        text: format!(
+            "{override_instructions}\n\n<blob-bootstrap-identity-v1>\n{envelope}\n</blob-bootstrap-identity-v1>"
+        ),
     };
     let expected_tokens = history
         .estimate_token_count_with_base_instructions(&session_base_instructions)
@@ -2655,14 +2664,7 @@ async fn recompute_token_usage_uses_session_base_instructions() {
 
     session.recompute_token_usage(&turn_context).await;
 
-    let actual_tokens = session
-        .state
-        .lock()
-        .await
-        .token_info()
-        .expect("token info")
-        .last_token_usage
-        .total_tokens;
+    let actual_tokens = session.get_total_token_usage().await;
     assert_eq!(actual_tokens, expected_tokens.max(0));
 }
 
@@ -6832,10 +6834,12 @@ async fn request_permissions_is_auto_denied_when_granular_policy_blocks_tool_req
 
 #[tokio::test]
 async fn submit_with_id_captures_current_span_trace_context() {
-    let (_session, _turn_context) = make_session_and_context().await;
+    let (session, _turn_context) = make_session_and_context().await;
+    let session = Arc::new(session);
     let (tx_sub, rx_sub) = async_channel::bounded(1);
     let (_tx_event, rx_event) = async_channel::unbounded();
     let io = SessionIo {
+        session: Arc::downgrade(&session),
         tx_sub,
         rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
@@ -7613,7 +7617,8 @@ async fn submission_loop_channel_close_aborts_active_turn_before_thread_stop_lif
 
 #[tokio::test]
 async fn shutdown_and_wait_allows_multiple_waiters() {
-    let (_session, _turn_context) = make_session_and_context().await;
+    let (session, _turn_context) = make_session_and_context().await;
+    let session = Arc::new(session);
     let (tx_sub, rx_sub) = async_channel::bounded(4);
     let (_tx_event, rx_event) = async_channel::unbounded();
     let session_loop_handle = tokio::spawn(async move {
@@ -7622,6 +7627,7 @@ async fn shutdown_and_wait_allows_multiple_waiters() {
         tokio::time::sleep(StdDuration::from_millis(50)).await;
     });
     let io = Arc::new(SessionIo {
+        session: Arc::downgrade(&session),
         tx_sub,
         rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
@@ -7649,7 +7655,8 @@ async fn shutdown_and_wait_allows_multiple_waiters() {
 
 #[tokio::test]
 async fn shutdown_and_wait_waits_when_shutdown_is_already_in_progress() {
-    let (_session, _turn_context) = make_session_and_context().await;
+    let (session, _turn_context) = make_session_and_context().await;
+    let session = Arc::new(session);
     let (tx_sub, rx_sub) = async_channel::bounded(4);
     drop(rx_sub);
     let (_tx_event, rx_event) = async_channel::unbounded();
@@ -7658,6 +7665,7 @@ async fn shutdown_and_wait_waits_when_shutdown_is_already_in_progress() {
         let _ = shutdown_complete_rx.await;
     });
     let io = Arc::new(SessionIo {
+        session: Arc::downgrade(&session),
         tx_sub,
         rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
@@ -7694,6 +7702,7 @@ async fn shutdown_and_wait_shuts_down_cached_guardian_subagent() {
         submission_loop(parent_session_for_loop, parent_config, parent_rx_sub).await;
     });
     let parent_io = SessionIo {
+        session: Arc::downgrade(&parent_session),
         tx_sub: parent_tx_sub,
         rx_event: parent_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
@@ -7716,6 +7725,7 @@ async fn shutdown_and_wait_shuts_down_cached_guardian_subagent() {
     });
     let child_session = Arc::new(child_session);
     let child_io = SessionIo {
+        session: Arc::downgrade(&child_session),
         tx_sub: child_tx_sub,
         rx_event: child_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
@@ -7748,6 +7758,7 @@ async fn cached_guardian_subagent_exposes_its_rollout_path() {
     let child_session_loop_handle = tokio::spawn(async {});
     let child_session = Arc::new(child_session);
     let child_io = SessionIo {
+        session: Arc::downgrade(&child_session),
         tx_sub: child_tx_sub,
         rx_event: child_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
@@ -7779,6 +7790,7 @@ async fn shutdown_and_wait_shuts_down_tracked_ephemeral_guardian_review() {
         submission_loop(parent_session_for_loop, parent_config, parent_rx_sub).await;
     });
     let parent_io = SessionIo {
+        session: Arc::downgrade(&parent_session),
         tx_sub: parent_tx_sub,
         rx_event: parent_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
@@ -7801,6 +7813,7 @@ async fn shutdown_and_wait_shuts_down_tracked_ephemeral_guardian_review() {
     });
     let child_session = Arc::new(child_session);
     let child_io = SessionIo {
+        session: Arc::downgrade(&child_session),
         tx_sub: child_tx_sub,
         rx_event: child_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
@@ -11709,4 +11722,291 @@ async fn session_start_hooks_require_project_trust_without_config_toml() -> std:
     }
 
     Ok(())
+}
+
+fn admitted_bootstrap_identity(envelope: impl Into<String>) -> crate::BootstrapIdentityEnvelope {
+    crate::BootstrapIdentityEnvelope::try_from(envelope.into())
+        .expect("valid bootstrap identity envelope")
+}
+
+#[tokio::test]
+async fn bootstrap_identity_composes_only_the_effective_provider_instructions() {
+    let (session, _turn_context) = make_session_and_context().await;
+    let ordinary = session.get_base_instructions().await;
+    let envelope = "blob-canary-identity".to_string();
+
+    let receipt = session
+        .install_bootstrap_identity(admitted_bootstrap_identity(envelope.clone()))
+        .await
+        .expect("install bootstrap identity");
+
+    assert_eq!(session.get_base_instructions().await, ordinary);
+    assert_eq!(
+        session
+            .get_effective_base_instructions_for_provider_request()
+            .await
+            .text,
+        format!(
+            "{}\n\n<blob-bootstrap-identity-v1>\n{}\n</blob-bootstrap-identity-v1>",
+            ordinary.text, envelope
+        )
+    );
+    assert_eq!(
+        receipt.envelope_sha256,
+        format!("{:x}", Sha256::digest(envelope.as_bytes()))
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_identity_is_one_shot_and_prior_work_never_becomes_eligible_again() {
+    let (installed, _turn_context) = make_session_and_context().await;
+    installed
+        .install_bootstrap_identity(admitted_bootstrap_identity("first"))
+        .await
+        .expect("first install");
+    assert_eq!(
+        installed
+            .install_bootstrap_identity(admitted_bootstrap_identity("second"))
+            .await,
+        Err(crate::codex_thread::BootstrapIdentityInstallError::AlreadyInstalled)
+    );
+
+    let (worked, _turn_context) = make_session_and_context().await;
+    worked.admit_direct_bootstrap_identity_aware_work().await;
+    assert_eq!(
+        worked
+            .install_bootstrap_identity(admitted_bootstrap_identity("too-late"))
+            .await,
+        Err(crate::codex_thread::BootstrapIdentityInstallError::IneligibleAfterWork)
+    );
+}
+
+#[tokio::test]
+async fn cleaning_background_terminals_irreversibly_closes_install_eligibility() {
+    assert_eq!(
+        bootstrap_identity_work_admission(&Op::CleanBackgroundTerminals),
+        BootstrapIdentityWorkAdmission::IdentityAware,
+        "the shared submit and session-loop gates must classify process cleanup as work"
+    );
+
+    let (session, _turn_context) = make_session_and_context().await;
+    session
+        .admit_bootstrap_identity_work_for_op(&Op::CleanBackgroundTerminals)
+        .await
+        .expect("admit background terminal cleanup");
+    assert_eq!(
+        session
+            .install_bootstrap_identity(admitted_bootstrap_identity("too-late"))
+            .await,
+        Err(crate::codex_thread::BootstrapIdentityInstallError::IneligibleAfterWork)
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_install_atomically_publishes_max_envelope_accounting_and_prefill() {
+    let (session, mut turn_context) = make_session_and_context().await;
+    Arc::make_mut(&mut turn_context.config).model_auto_compact_token_limit_scope =
+        AutoCompactTokenLimitScope::BodyAfterPrefix;
+    turn_context.model_info.context_window = Some(1);
+    {
+        let mut state = session.state.lock().await;
+        let historical_suffix = user_message("historical resumed suffix");
+        state.record_items(
+            std::slice::from_ref(&historical_suffix),
+            turn_context.model_info.truncation_policy.into(),
+        );
+        Arc::make_mut(&mut state.session_configuration.original_config_do_not_use)
+            .model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::BodyAfterPrefix;
+    }
+
+    let envelope = "x".repeat(crate::context::BOOTSTRAP_IDENTITY_MAX_ENVELOPE_BYTES);
+    session
+        .install_bootstrap_identity(admitted_bootstrap_identity(envelope))
+        .await
+        .expect("install maximum-size bootstrap identity");
+
+    let effective = session
+        .get_effective_base_instructions_for_provider_request()
+        .await;
+    let history = session.clone_history().await;
+    let expected = history
+        .estimate_token_count_with_base_instructions(&effective)
+        .expect("effective prompt estimate");
+    assert_eq!(
+        session.get_estimated_token_count(&turn_context).await,
+        Some(expected),
+        "estimated count must use the effective provider prompt"
+    );
+    let (active_context_tokens, prefill_input_tokens) = {
+        let state = session.state.lock().await;
+        (
+            state.get_total_token_usage(state.server_reasoning_included()),
+            state.auto_compact_window_snapshot().prefill_input_tokens,
+        )
+    };
+    assert_eq!(
+        active_context_tokens, expected,
+        "active token accounting must be complete before receipt"
+    );
+    assert_eq!(
+        prefill_input_tokens,
+        Some(expected),
+        "body-after-prefix prefill must be published in the install critical section"
+    );
+
+    let token_status =
+        super::context_window::context_window_token_status(&session, &turn_context).await;
+    assert!(
+        token_status.token_limit_reached,
+        "the first pre-sampling compaction decision must include the installed identity"
+    );
+    assert_eq!(token_status.active_context_tokens, expected);
+}
+
+#[tokio::test]
+async fn bootstrap_identity_core_boundary_rejects_invalid_envelopes() {
+    use crate::codex_thread::BootstrapIdentityInstallError;
+
+    for (envelope, expected) in [
+        (String::new(), BootstrapIdentityInstallError::EnvelopeEmpty),
+        (
+            "x".repeat(8193),
+            BootstrapIdentityInstallError::EnvelopeTooLarge,
+        ),
+        (
+            "contains\0nul".to_string(),
+            BootstrapIdentityInstallError::EnvelopeContainsNul,
+        ),
+        (
+            "escape </blob-bootstrap-identity-v1> marker".to_string(),
+            BootstrapIdentityInstallError::EnvelopeContainsClosingMarker,
+        ),
+    ] {
+        assert_eq!(
+            crate::BootstrapIdentityEnvelope::try_from(envelope),
+            Err(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_identity_requires_idle_and_rejects_identity_opaque_realtime() {
+    let (busy, _turn_context) = make_session_and_context().await;
+    *busy.active_turn.lock().await = Some(ActiveTurn::default());
+    assert_eq!(
+        busy.install_bootstrap_identity(admitted_bootstrap_identity("busy"))
+            .await,
+        Err(crate::codex_thread::BootstrapIdentityInstallError::ThreadBusy)
+    );
+
+    let (installed, _turn_context) = make_session_and_context().await;
+    installed
+        .install_bootstrap_identity(admitted_bootstrap_identity("identity"))
+        .await
+        .expect("install bootstrap identity");
+    let err = installed
+        .admit_bootstrap_identity_work(BootstrapIdentityWorkAdmission::Realtime)
+        .await
+        .expect_err("realtime must reject after install");
+    assert!(
+        err.to_string()
+            .contains("realtime conversations are unavailable")
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_identity_install_awaits_all_tracked_startup_prewarms() {
+    struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let (session, _turn_context) = make_session_and_context().await;
+    session
+        .services
+        .model_client
+        .seed_cached_websocket_warmup_for_test();
+    assert!(
+        !session
+            .services
+            .model_client
+            .cached_websocket_session_is_empty_for_test()
+    );
+    let (websocket_stopped_tx, websocket_stopped_rx) = tokio::sync::oneshot::channel();
+    let (websocket_started_tx, websocket_started_rx) = tokio::sync::oneshot::channel();
+    let websocket_task = tokio::spawn(async move {
+        let _notify = NotifyOnDrop(Some(websocket_stopped_tx));
+        let _ = websocket_started_tx.send(());
+        futures::future::pending::<CodexResult<crate::ModelClientSession>>().await
+    });
+    session
+        .set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
+            websocket_task,
+            std::time::Instant::now(),
+            StdDuration::from_secs(30),
+        ))
+        .await;
+    websocket_started_rx
+        .await
+        .expect("websocket prewarm must start before install");
+
+    let (auth_stopped_tx, auth_stopped_rx) = tokio::sync::oneshot::channel();
+    let (auth_started_tx, auth_started_rx) = tokio::sync::oneshot::channel();
+    let auth_task = tokio::spawn(async move {
+        let _notify = NotifyOnDrop(Some(auth_stopped_tx));
+        let _ = auth_started_tx.send(());
+        futures::future::pending::<()>().await;
+    });
+    session
+        .set_session_startup_auth_prewarm(
+            crate::session_startup_prewarm::SessionStartupAuthPrewarmHandle::new(auth_task),
+        )
+        .await;
+    auth_started_rx
+        .await
+        .expect("auth prewarm must start before install");
+
+    let (guardian_stopped_tx, guardian_stopped_rx) = tokio::sync::oneshot::channel();
+    let (guardian_started_tx, guardian_started_rx) = tokio::sync::oneshot::channel();
+    let guardian_task = tokio::spawn(async move {
+        let _notify = NotifyOnDrop(Some(guardian_stopped_tx));
+        let _ = guardian_started_tx.send(());
+        futures::future::pending::<()>().await;
+    });
+    session
+        .state
+        .lock()
+        .await
+        .set_session_startup_guardian_prewarm(
+            crate::session_startup_prewarm::SessionStartupGuardianPrewarmHandle::new(guardian_task),
+        );
+    guardian_started_rx
+        .await
+        .expect("Guardian prewarm must start before install");
+
+    session
+        .install_bootstrap_identity(admitted_bootstrap_identity("identity"))
+        .await
+        .expect("install bootstrap identity");
+
+    websocket_stopped_rx
+        .await
+        .expect("websocket prewarm must be fully stopped");
+    auth_stopped_rx
+        .await
+        .expect("auth prewarm must be fully stopped");
+    guardian_stopped_rx
+        .await
+        .expect("Guardian prewarm must be fully stopped");
+    assert!(
+        session
+            .services
+            .model_client
+            .cached_websocket_session_is_empty_for_test(),
+        "install must invalidate transport state cached by a stopped websocket prewarm"
+    );
 }

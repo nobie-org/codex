@@ -241,6 +241,11 @@ pub(super) async fn ensure_listener_task_running(
         .await;
     let thread_settings_baseline =
         thread_settings_from_config_snapshot(&conversation.config_snapshot().await);
+    let listener_generation = listener_task_context
+        .thread_state_manager
+        .allocate_listener_generation()
+        .await
+        .ok_or_else(|| internal_error("thread listener generation space exhausted"))?;
     let (mut listener_command_rx, listener_generation) = {
         let mut thread_state = thread_state.lock().await;
         if thread_state.listener_matches(&conversation) {
@@ -251,6 +256,7 @@ pub(super) async fn ensure_listener_task_running(
             &conversation,
             watch_registration,
             thread_settings_baseline,
+            listener_generation,
         );
         let Some(listener_command_tx) = thread_state.listener_command_tx() else {
             tracing::warn!(
@@ -290,6 +296,7 @@ pub(super) async fn ensure_listener_task_running(
                     handle_thread_listener_command(
                         conversation_id,
                         &conversation,
+                        listener_generation,
                         codex_home.as_path(),
                         &thread_state_manager,
                         &thread_state,
@@ -383,7 +390,7 @@ pub(super) async fn ensure_listener_task_running(
         }
 
         let mut thread_state = thread_state.lock().await;
-        if thread_state.listener_generation == listener_generation {
+        if thread_state.listener_generation == Some(listener_generation) {
             thread_state_manager.unregister_listener_command_tx(conversation_id);
             thread_state.clear_listener();
         }
@@ -452,9 +459,14 @@ pub(super) async fn unload_thread_without_subscribers(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "bootstrap installation holds the listener state lock so the generation proof cannot change before the receipt"
+)]
 pub(super) async fn handle_thread_listener_command(
     conversation_id: ThreadId,
     conversation: &Arc<CodexThread>,
+    listener_generation: std::num::NonZeroU64,
     codex_home: &Path,
     thread_state_manager: &ThreadStateManager,
     thread_state: &Arc<Mutex<ThreadState>>,
@@ -516,6 +528,48 @@ pub(super) async fn handle_thread_listener_command(
             )
             .await;
             let _ = completion_tx.send(());
+        }
+        ThreadListenerCommand::InstallBootstrapIdentity {
+            requesting_connection_id,
+            expected_listener_generation,
+            expected_thread,
+            envelope,
+            completion_tx,
+        } => {
+            let result = async {
+                if pending_thread_unloads
+                    .lock()
+                    .await
+                    .contains(&conversation_id)
+                {
+                    return Err(crate::thread_state::BootstrapIdentityListenerError::Unloading);
+                }
+                let Some(_subscription_guard) = thread_state_manager
+                    .strict_thread_subscription_guard(conversation_id, requesting_connection_id)
+                    .await
+                else {
+                    return Err(crate::thread_state::BootstrapIdentityListenerError::NotSubscribed);
+                };
+
+                let state = thread_state.lock().await;
+                if !crate::thread_state::bootstrap_identity_listener_receipt_is_current(
+                    listener_generation,
+                    expected_listener_generation,
+                    state.listener_generation,
+                    state.listener_matches(conversation),
+                    Arc::ptr_eq(conversation, &expected_thread),
+                ) {
+                    return Err(crate::thread_state::BootstrapIdentityListenerError::StaleListener);
+                }
+
+                let receipt = conversation.install_bootstrap_identity(envelope).await?;
+                Ok(crate::thread_state::BootstrapIdentityInstallCompletion {
+                    receipt,
+                    listener_generation,
+                })
+            }
+            .await;
+            let _ = completion_tx.send(result);
         }
     }
 }

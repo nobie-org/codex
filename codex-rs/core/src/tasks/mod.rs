@@ -292,6 +292,7 @@ impl Session {
         task: T,
         mailbox_parent_provenance: MailboxParentProvenance,
     ) {
+        self.admit_direct_bootstrap_identity_aware_work().await;
         let task: Arc<dyn AnySessionTask> = Arc::new(task);
         let task_kind = task.kind();
         let span_name = task.span_name();
@@ -455,6 +456,8 @@ impl Session {
         {
             return;
         }
+
+        self.admit_direct_bootstrap_identity_aware_work().await;
 
         {
             let mut active_turn = self.active_turn.lock().await;

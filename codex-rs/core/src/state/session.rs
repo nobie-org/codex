@@ -11,11 +11,15 @@ use super::AdditionalContextStore;
 use super::auto_compact_window::AutoCompactWindow;
 use super::auto_compact_window::AutoCompactWindowIds;
 use super::auto_compact_window::AutoCompactWindowSnapshot;
+use crate::context::BootstrapIdentityEnvelope;
 use crate::context_manager::ContextManager;
 use crate::session::PreviousTurnSettings;
 use crate::session::session::SessionConfiguration;
 use crate::session::time_reminder::CurrentTimeReminderState;
+use crate::session_startup_prewarm::SessionStartupAuthPrewarmHandle;
+use crate::session_startup_prewarm::SessionStartupGuardianPrewarmHandle;
 use crate::session_startup_prewarm::SessionStartupPrewarmHandle;
+use crate::session_startup_prewarm::SessionStartupPrewarms;
 use codex_protocol::protocol::RateLimitSnapshot;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TokenUsageInfo;
@@ -38,6 +42,11 @@ pub(crate) struct SessionState {
     auto_compact_window: AutoCompactWindow,
     /// Startup prewarmed session prepared during session initialization.
     pub(crate) startup_prewarm: Option<SessionStartupPrewarmHandle>,
+    /// Startup authentication warmup for HTTP-backed sessions.
+    pub(crate) startup_auth_prewarm: Option<SessionStartupAuthPrewarmHandle>,
+    /// Startup Guardian review session initialization.
+    pub(crate) startup_guardian_prewarm: Option<SessionStartupGuardianPrewarmHandle>,
+    pub(crate) bootstrap_identity: BootstrapIdentityState,
     pub(crate) current_time_reminder: CurrentTimeReminderState,
     pub(crate) active_connector_selection: HashSet<String>,
     pub(crate) pending_session_start_sources: VecDeque<codex_hooks::SessionStartSource>,
@@ -70,6 +79,9 @@ impl SessionState {
             previous_turn_settings: None,
             auto_compact_window: AutoCompactWindow::new_with_ids(auto_compact_window_ids),
             startup_prewarm: None,
+            startup_auth_prewarm: None,
+            startup_guardian_prewarm: None,
+            bootstrap_identity: BootstrapIdentityState::Eligible,
             current_time_reminder: CurrentTimeReminderState::default(),
             active_connector_selection: HashSet::new(),
             pending_session_start_sources: VecDeque::new(),
@@ -124,6 +136,18 @@ impl SessionState {
 
     pub(crate) fn set_token_info(&mut self, info: Option<TokenUsageInfo>) {
         self.history.set_token_info(info);
+    }
+
+    pub(crate) fn set_estimated_active_token_usage(
+        &mut self,
+        estimated: i64,
+        model_context_window: Option<i64>,
+    ) {
+        self.history.set_estimated_active_token_usage(
+            estimated,
+            self.server_reasoning_included,
+            model_context_window,
+        );
     }
 
     pub(crate) fn set_reference_context_item(&mut self, item: Option<TurnContextItem>) {
@@ -257,6 +281,28 @@ impl SessionState {
         self.startup_prewarm.take()
     }
 
+    pub(crate) fn set_session_startup_auth_prewarm(
+        &mut self,
+        startup_auth_prewarm: SessionStartupAuthPrewarmHandle,
+    ) {
+        self.startup_auth_prewarm = Some(startup_auth_prewarm);
+    }
+
+    pub(crate) fn set_session_startup_guardian_prewarm(
+        &mut self,
+        startup_guardian_prewarm: SessionStartupGuardianPrewarmHandle,
+    ) {
+        self.startup_guardian_prewarm = Some(startup_guardian_prewarm);
+    }
+
+    pub(crate) fn take_session_startup_prewarms(&mut self) -> SessionStartupPrewarms {
+        SessionStartupPrewarms {
+            websocket: self.startup_prewarm.take(),
+            auth: self.startup_auth_prewarm.take(),
+            guardian: self.startup_guardian_prewarm.take(),
+        }
+    }
+
     // Adds connector IDs to the active set and returns the merged selection.
     pub(crate) fn merge_connector_selection<I>(&mut self, connector_ids: I) -> HashSet<String>
     where
@@ -313,6 +359,12 @@ impl SessionState {
             .get(environment_id)
             .cloned()
     }
+}
+
+pub(crate) enum BootstrapIdentityState {
+    Eligible,
+    IneligibleAfterWork,
+    Installed(BootstrapIdentityEnvelope),
 }
 
 // Sometimes new snapshots don't include credits or plan information.

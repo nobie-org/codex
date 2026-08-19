@@ -102,6 +102,50 @@ pub enum TryStartTurnIfIdleRejectionReason {
     Busy,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootstrapIdentityInstallReceipt {
+    pub envelope_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BootstrapIdentityInstallError {
+    #[error("bootstrap identity envelope must not be empty")]
+    EnvelopeEmpty,
+    #[error("bootstrap identity envelope exceeds 8192 UTF-8 bytes")]
+    EnvelopeTooLarge,
+    #[error("bootstrap identity envelope must not contain NUL")]
+    EnvelopeContainsNul,
+    #[error("bootstrap identity envelope must not contain its closing marker")]
+    EnvelopeContainsClosingMarker,
+    #[error("bootstrap identity was already installed")]
+    AlreadyInstalled,
+    #[error("bootstrap identity eligibility was consumed by prior work")]
+    IneligibleAfterWork,
+    #[error("bootstrap identity requires an idle thread")]
+    ThreadBusy,
+    #[error("bootstrap identity cannot be installed while realtime is active")]
+    RealtimeActive,
+}
+
+impl TryFrom<String> for crate::context::BootstrapIdentityEnvelope {
+    type Error = BootstrapIdentityInstallError;
+
+    fn try_from(envelope: String) -> Result<Self, Self::Error> {
+        Self::try_new(envelope).map_err(|err| match err {
+            crate::context::BootstrapIdentityEnvelopeError::Empty => Self::Error::EnvelopeEmpty,
+            crate::context::BootstrapIdentityEnvelopeError::TooLarge => {
+                Self::Error::EnvelopeTooLarge
+            }
+            crate::context::BootstrapIdentityEnvelopeError::ContainsNul => {
+                Self::Error::EnvelopeContainsNul
+            }
+            crate::context::BootstrapIdentityEnvelopeError::ContainsClosingMarker => {
+                Self::Error::EnvelopeContainsClosingMarker
+            }
+        })
+    }
+}
+
 /// Rejection returned when an extension asks to start automatic idle work but
 /// the thread is not eligible to run it.
 #[derive(Debug)]
@@ -226,6 +270,13 @@ impl CodexThread {
 
     pub async fn submit(&self, op: Op) -> CodexResult<String> {
         self.io.submit(op).await
+    }
+
+    pub async fn install_bootstrap_identity(
+        &self,
+        envelope: crate::context::BootstrapIdentityEnvelope,
+    ) -> Result<BootstrapIdentityInstallReceipt, BootstrapIdentityInstallError> {
+        self.session.install_bootstrap_identity(envelope).await
     }
 
     /// Returns the session telemetry handle for thread-scoped production instrumentation.
@@ -481,6 +532,9 @@ impl CodexThread {
     }
 
     pub async fn terminate_background_terminal(&self, process_id: i32) -> bool {
+        self.session
+            .admit_direct_bootstrap_identity_aware_work()
+            .await;
         self.session.terminate_background_terminal(process_id).await
     }
 
@@ -501,6 +555,9 @@ impl CodexThread {
 
     /// Records a user-role session-prefix message without creating a new user turn boundary.
     pub(crate) async fn inject_user_message_without_turn(&self, message: String) {
+        self.session
+            .admit_direct_bootstrap_identity_aware_work()
+            .await;
         let item = ResponseItem::Message {
             id: None,
             role: "user".to_string(),
@@ -520,6 +577,10 @@ impl CodexThread {
                 "items must not be empty".to_string(),
             ));
         }
+
+        self.session
+            .admit_direct_bootstrap_identity_aware_work()
+            .await;
 
         let turn_context = self.session.new_default_turn().await;
         if self.session.reference_context_item().await.is_none() {
@@ -663,11 +724,17 @@ impl CodexThread {
     /// config snapshot. Thread-scoped layers and session-static settings remain
     /// unchanged.
     pub async fn refresh_runtime_config(&self, next_config: crate::config::Config) {
+        self.session
+            .admit_direct_bootstrap_identity_aware_work()
+            .await;
         self.session.refresh_runtime_config(next_config).await;
     }
 
     /// Refresh MCP configuration and managed requirements without reloading unrelated settings.
     pub async fn refresh_mcp_config(&self, next_config: crate::config::Config) {
+        self.session
+            .admit_direct_bootstrap_identity_aware_work()
+            .await;
         self.session.refresh_mcp_config(next_config).await;
     }
 
@@ -689,6 +756,9 @@ impl CodexThread {
         server: &str,
         uri: &str,
     ) -> anyhow::Result<serde_json::Value> {
+        self.session
+            .admit_direct_bootstrap_identity_aware_work()
+            .await;
         self.session.refresh_mcp_if_dirty().await;
         let result = self
             .session
@@ -707,6 +777,9 @@ impl CodexThread {
         arguments: Option<serde_json::Value>,
         meta: Option<serde_json::Value>,
     ) -> anyhow::Result<CallToolResult> {
+        self.session
+            .admit_direct_bootstrap_identity_aware_work()
+            .await;
         self.session.refresh_mcp_if_dirty().await;
         self.session
             .services

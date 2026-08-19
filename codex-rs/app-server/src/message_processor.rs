@@ -1051,6 +1051,11 @@ impl MessageProcessor {
                     .thread_unsubscribe(&request_id, params)
                     .await
             }
+            ClientRequest::ThreadBootstrapIdentityInstall { params, .. } => {
+                self.thread_processor
+                    .thread_bootstrap_identity_install(&request_id, params)
+                    .await
+            }
             ClientRequest::ThreadResume { params, .. } => {
                 self.thread_processor
                     .thread_resume(

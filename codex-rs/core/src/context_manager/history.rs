@@ -81,6 +81,40 @@ impl ContextManager {
         self.token_info = info;
     }
 
+    /// Publishes a locally estimated active-context total without treating it as billed usage.
+    /// `get_total_token_usage` adds locally recorded suffix/reasoning items to the last provider
+    /// total, so subtract those components here to make its resulting total equal `estimated`.
+    pub(crate) fn set_estimated_active_token_usage(
+        &mut self,
+        estimated: i64,
+        server_reasoning_included: bool,
+        model_context_window: Option<i64>,
+    ) {
+        let locally_counted_tokens = self
+            .items_after_last_model_generated_item()
+            .iter()
+            .map(estimate_item_token_count)
+            .fold(0i64, i64::saturating_add)
+            .saturating_add(if server_reasoning_included {
+                0
+            } else {
+                self.get_non_last_reasoning_items_tokens()
+            });
+        let mut info = self.token_info.clone().unwrap_or(TokenUsageInfo {
+            total_token_usage: TokenUsage::default(),
+            last_token_usage: TokenUsage::default(),
+            model_context_window: None,
+        });
+        info.last_token_usage = TokenUsage {
+            total_tokens: estimated.max(0).saturating_sub(locally_counted_tokens),
+            ..TokenUsage::default()
+        };
+        if let Some(model_context_window) = model_context_window {
+            info.model_context_window = Some(model_context_window);
+        }
+        self.token_info = Some(info);
+    }
+
     pub(crate) fn set_reference_context_item(&mut self, item: Option<TurnContextItem>) {
         self.reference_context_item = item;
     }

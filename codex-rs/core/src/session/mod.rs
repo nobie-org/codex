@@ -6,6 +6,7 @@ use std::fmt::Debug;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -176,6 +177,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::client::ModelClient;
+use crate::codex_thread::BootstrapIdentityInstallError;
+use crate::codex_thread::BootstrapIdentityInstallReceipt;
 use crate::codex_thread::ThreadConfigSnapshot;
 #[cfg(test)]
 use crate::compact::collect_user_messages;
@@ -186,6 +189,7 @@ use crate::config::PermissionProfileSnapshot;
 use crate::config::PermissionProfileState;
 use crate::config::StartedNetworkProxy;
 use crate::config::resolve_web_search_mode_for_turn;
+use crate::context::BootstrapIdentityEnvelope;
 use crate::context_manager::ContextManager;
 use crate::thread_rollout_truncation::initial_history_has_prior_user_turns;
 use codex_config::CONFIG_TOML_FILE;
@@ -307,10 +311,14 @@ use crate::mcp::McpManager;
 use crate::mcp::McpThreadIdentity;
 use crate::network_policy_decision::execpolicy_network_rule_amendment;
 use crate::rollout::map_session_init_error;
+use crate::session_startup_prewarm::SessionStartupAuthPrewarmHandle;
+use crate::session_startup_prewarm::SessionStartupGuardianPrewarmHandle;
 use crate::session_startup_prewarm::SessionStartupPrewarmHandle;
+use crate::session_startup_prewarm::SessionStartupPrewarms;
 use crate::shell;
 use crate::state::AutoCompactWindowIds;
 use crate::state::AutoCompactWindowSnapshot;
+use crate::state::BootstrapIdentityState;
 use crate::state::PendingRequestPermissions;
 use crate::state::SessionServices;
 use crate::state::SessionState;
@@ -391,6 +399,7 @@ use codex_utils_stream_parser::ProposedPlanSegment;
 /// submission senders be dropped to terminate the session loop. The shared
 /// completion future observes that shutdown.
 pub(crate) struct SessionIo {
+    pub(crate) session: Weak<Session>,
     pub(crate) tx_sub: Sender<Submission>,
     pub(crate) rx_event: Receiver<Event>,
     // Last known status of the agent.
@@ -398,6 +407,67 @@ pub(crate) struct SessionIo {
     // Shared future for the background submission loop completion so multiple
     // callers can wait for shutdown.
     pub(crate) session_loop_termination: SessionLoopTermination,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BootstrapIdentityWorkAdmission {
+    NoNewWork,
+    IdentityAware,
+    Realtime,
+}
+
+fn bootstrap_identity_work_admission(op: &Op) -> BootstrapIdentityWorkAdmission {
+    match op {
+        Op::Interrupt
+        | Op::ThreadSettings { .. }
+        | Op::SetThreadMemoryMode { .. }
+        | Op::RealtimeConversationListVoices
+        | Op::Shutdown => BootstrapIdentityWorkAdmission::NoNewWork,
+        Op::RealtimeConversationStart(_) => BootstrapIdentityWorkAdmission::Realtime,
+        Op::CleanBackgroundTerminals
+        | Op::RealtimeConversationAudio(_)
+        | Op::RealtimeConversationText(_)
+        | Op::RealtimeConversationSpeech(_)
+        | Op::RealtimeConversationClose
+        | Op::UserInput { .. }
+        | Op::InterAgentCommunication { .. }
+        | Op::Compact
+        | Op::Review { .. }
+        | Op::RunUserShellCommand { .. }
+        | Op::ThreadRollback { .. }
+        | Op::ExecApproval { .. }
+        | Op::PatchApproval { .. }
+        | Op::ResolveElicitation { .. }
+        | Op::UserInputAnswer { .. }
+        | Op::RequestPermissionsResponse { .. }
+        | Op::DynamicToolResponse { .. }
+        | Op::ApproveGuardianDeniedAction { .. }
+        | Op::ReloadUserConfig
+        | Op::RefreshMcpServers => BootstrapIdentityWorkAdmission::IdentityAware,
+        // Op is non-exhaustive. New operations are work until explicitly proven inert.
+        _ => BootstrapIdentityWorkAdmission::IdentityAware,
+    }
+}
+
+fn provider_request_base_instructions(
+    state: &SessionState,
+) -> (BaseInstructions, Option<BaseInstructions>) {
+    let base = &state.session_configuration.base_instructions;
+    match &state.bootstrap_identity {
+        BootstrapIdentityState::Installed(envelope) => {
+            let rendered = envelope.render();
+            let mut text = String::with_capacity(base.len() + rendered.len());
+            text.push_str(base);
+            text.push_str(&rendered);
+            (
+                BaseInstructions { text },
+                Some(BaseInstructions { text: base.clone() }),
+            )
+        }
+        BootstrapIdentityState::Eligible | BootstrapIdentityState::IneligibleAfterWork => {
+            (BaseInstructions { text: base.clone() }, None)
+        }
+    }
 }
 
 pub(crate) type SessionLoopTermination = Shared<BoxFuture<'static, ()>>;
@@ -775,6 +845,7 @@ impl Session {
                 .await;
         });
         let io = SessionIo {
+            session: Arc::downgrade(&session),
             tx_sub,
             rx_event,
             agent_status: agent_status_rx,
@@ -831,6 +902,12 @@ impl SessionIo {
 
     /// Use sparingly: prefer `submit()` so submission IDs are generated consistently.
     pub(crate) async fn submit_with_id(&self, mut sub: Submission) -> CodexResult<()> {
+        if bootstrap_identity_work_admission(&sub.op) != BootstrapIdentityWorkAdmission::NoNewWork {
+            let session = self.session.upgrade().ok_or(CodexErr::InternalAgentDied)?;
+            session
+                .admit_bootstrap_identity_work_for_op(&sub.op)
+                .await?;
+        }
         if sub.trace.is_none() {
             sub.trace = current_span_w3c_trace_context();
         }
@@ -1252,8 +1329,18 @@ impl Session {
         &self,
         turn_context: &TurnContext,
     ) -> Option<i64> {
-        let history = self.clone_history().await;
-        history.estimate_token_count(turn_context)
+        let state = self.state.lock().await;
+        match &state.bootstrap_identity {
+            BootstrapIdentityState::Installed(_) => {
+                let base_instructions = provider_request_base_instructions(&state).0;
+                state
+                    .history
+                    .estimate_token_count_with_base_instructions(&base_instructions)
+            }
+            BootstrapIdentityState::Eligible | BootstrapIdentityState::IneligibleAfterWork => {
+                state.history.estimate_token_count(turn_context)
+            }
+        }
     }
 
     pub(crate) async fn get_base_instructions(&self) -> BaseInstructions {
@@ -1261,6 +1348,135 @@ impl Session {
         BaseInstructions {
             text: state.session_configuration.base_instructions.clone(),
         }
+    }
+
+    pub(crate) async fn get_effective_base_instructions_for_provider_request(
+        &self,
+    ) -> BaseInstructions {
+        self.get_provider_request_base_instructions().await.0
+    }
+
+    /// Returns the provider-visible instructions and, only when they differ,
+    /// the ordinary instructions that durable traces are allowed to persist.
+    pub(crate) async fn get_provider_request_base_instructions(
+        &self,
+    ) -> (BaseInstructions, Option<BaseInstructions>) {
+        let state = self.state.lock().await;
+        provider_request_base_instructions(&state)
+    }
+
+    fn admit_bootstrap_identity_work(
+        &self,
+        admission: BootstrapIdentityWorkAdmission,
+    ) -> BoxFuture<'_, CodexResult<()>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().await;
+            if admission == BootstrapIdentityWorkAdmission::NoNewWork {
+                return Ok(());
+            }
+            match &state.bootstrap_identity {
+                BootstrapIdentityState::Eligible => {
+                    state.bootstrap_identity = BootstrapIdentityState::IneligibleAfterWork;
+                    Ok(())
+                }
+                BootstrapIdentityState::IneligibleAfterWork => Ok(()),
+                BootstrapIdentityState::Installed(_)
+                    if admission == BootstrapIdentityWorkAdmission::Realtime =>
+                {
+                    Err(CodexErr::InvalidRequest(
+                        "realtime conversations are unavailable after bootstrap identity installation"
+                            .to_string(),
+                    ))
+                }
+                BootstrapIdentityState::Installed(_) => Ok(()),
+            }
+        })
+    }
+
+    pub(crate) fn admit_bootstrap_identity_work_for_op<'a>(
+        &'a self,
+        op: &'a Op,
+    ) -> BoxFuture<'a, CodexResult<()>> {
+        Box::pin(async move {
+            let admission = bootstrap_identity_work_admission(op);
+            self.admit_bootstrap_identity_work(admission).await
+        })
+    }
+
+    pub(crate) fn admit_direct_bootstrap_identity_aware_work(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut state = self.state.lock().await;
+            if matches!(state.bootstrap_identity, BootstrapIdentityState::Eligible) {
+                state.bootstrap_identity = BootstrapIdentityState::IneligibleAfterWork;
+            }
+        })
+    }
+
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "bootstrap installation must exclude work admission until every startup prewarm is quiescent"
+    )]
+    pub(crate) async fn install_bootstrap_identity(
+        &self,
+        envelope: BootstrapIdentityEnvelope,
+    ) -> Result<BootstrapIdentityInstallReceipt, BootstrapIdentityInstallError> {
+        let mut state = self.state.lock().await;
+        match &state.bootstrap_identity {
+            BootstrapIdentityState::Eligible => {}
+            BootstrapIdentityState::IneligibleAfterWork => {
+                return Err(BootstrapIdentityInstallError::IneligibleAfterWork);
+            }
+            BootstrapIdentityState::Installed(_) => {
+                return Err(BootstrapIdentityInstallError::AlreadyInstalled);
+            }
+        }
+
+        let active_turn = self.active_turn.lock().await;
+        if active_turn.is_some() {
+            return Err(BootstrapIdentityInstallError::ThreadBusy);
+        }
+        if self.conversation.running_state().await.is_some() {
+            return Err(BootstrapIdentityInstallError::RealtimeActive);
+        }
+
+        let startup_prewarms = state.take_session_startup_prewarms();
+        startup_prewarms.abort().await;
+        self.guardian_review_session
+            .discard_sessions_for_bootstrap_install()
+            .await;
+        self.services
+            .model_client
+            .invalidate_cached_websocket_session();
+
+        state.bootstrap_identity = BootstrapIdentityState::Installed(envelope);
+        let BootstrapIdentityState::Installed(envelope) = &state.bootstrap_identity else {
+            unreachable!("bootstrap identity was just installed");
+        };
+        let envelope_sha256 = envelope.sha256().to_string();
+        // Installation changes the provider prompt. Publish every derived token view while
+        // admission is still excluded so the receipt cannot race a first-turn compact or
+        // analytics read that was computed from the ordinary instructions.
+        let effective_base_instructions = provider_request_base_instructions(&state).0;
+        if let Some(estimated_total_tokens) = state
+            .history
+            .estimate_token_count_with_base_instructions(&effective_base_instructions)
+        {
+            state.set_estimated_active_token_usage(
+                estimated_total_tokens,
+                /*model_context_window*/ None,
+            );
+            if matches!(
+                state
+                    .session_configuration
+                    .original_config_do_not_use
+                    .model_auto_compact_token_limit_scope,
+                AutoCompactTokenLimitScope::BodyAfterPrefix
+            ) {
+                state.set_auto_compact_window_estimated_prefill(estimated_total_tokens);
+            }
+        }
+        drop(active_turn);
+        Ok(BootstrapIdentityInstallReceipt { envelope_sha256 })
     }
 
     // Merges connector IDs into the session-level explicit connector selection.
@@ -1461,7 +1677,9 @@ impl Session {
             AutoCompactTokenLimitScope::BodyAfterPrefix
         ) {
             let history = self.clone_history().await;
-            let base_instructions = self.get_base_instructions().await;
+            let base_instructions = self
+                .get_effective_base_instructions_for_provider_request()
+                .await;
             history.estimate_token_count_with_base_instructions(&base_instructions)
         } else {
             None
@@ -1628,6 +1846,43 @@ impl Session {
     pub(crate) async fn take_session_startup_prewarm(&self) -> Option<SessionStartupPrewarmHandle> {
         let mut state = self.state.lock().await;
         state.take_session_startup_prewarm()
+    }
+
+    pub(crate) async fn set_session_startup_auth_prewarm(
+        &self,
+        startup_auth_prewarm: SessionStartupAuthPrewarmHandle,
+    ) {
+        let mut state = self.state.lock().await;
+        state.set_session_startup_auth_prewarm(startup_auth_prewarm);
+    }
+
+    pub(crate) fn schedule_session_startup_guardian_prewarm(
+        self: &Arc<Self>,
+        guardian_parent_turn: Arc<TurnContext>,
+    ) -> BoxFuture<'_, ()> {
+        // Boxing breaks the Session::new -> startup prewarm -> Guardian -> Session::new
+        // future recursion while registration remains atomic with installation.
+        Box::pin(async move {
+            let mut state = self.state.lock().await;
+            let guardian_session = Arc::clone(self);
+            let task = tokio::spawn(async move {
+                if let Err(err) = guardian_session
+                    .guardian_review_session
+                    .initialize(Arc::clone(&guardian_session), guardian_parent_turn)
+                    .await
+                {
+                    warn!("failed to initialize guardian review session: {err:#}");
+                }
+            });
+            state.set_session_startup_guardian_prewarm(SessionStartupGuardianPrewarmHandle::new(
+                task,
+            ));
+        })
+    }
+
+    pub(crate) async fn take_session_startup_prewarms(&self) -> SessionStartupPrewarms {
+        let mut state = self.state.lock().await;
+        state.take_session_startup_prewarms()
     }
 
     pub(crate) async fn get_config(&self) -> std::sync::Arc<Config> {
@@ -3811,7 +4066,9 @@ impl Session {
 
     pub(crate) async fn recompute_token_usage(&self, turn_context: &TurnContext) {
         let history = self.clone_history().await;
-        let base_instructions = self.get_base_instructions().await;
+        let base_instructions = self
+            .get_effective_base_instructions_for_provider_request()
+            .await;
         let Some(estimated_total_tokens) =
             history.estimate_token_count_with_base_instructions(&base_instructions)
         else {
@@ -3819,27 +4076,10 @@ impl Session {
         };
         {
             let mut state = self.state.lock().await;
-            let mut info = state.token_info().unwrap_or(TokenUsageInfo {
-                total_token_usage: TokenUsage::default(),
-                last_token_usage: TokenUsage::default(),
-                model_context_window: None,
-            });
-
-            info.last_token_usage = TokenUsage {
-                input_tokens: 0,
-                cached_input_tokens: 0,
-                cache_write_input_tokens: 0,
-                output_tokens: 0,
-                reasoning_output_tokens: 0,
-                total_tokens: estimated_total_tokens.max(0),
-                codex_rollout_budget_units: None,
-            };
-
-            if let Some(model_context_window) = turn_context.model_context_window() {
-                info.model_context_window = Some(model_context_window);
-            }
-
-            state.set_token_info(Some(info));
+            state.set_estimated_active_token_usage(
+                estimated_total_tokens,
+                turn_context.model_context_window(),
+            );
         }
         self.set_auto_compact_window_estimated_prefill_for_scope(
             turn_context,

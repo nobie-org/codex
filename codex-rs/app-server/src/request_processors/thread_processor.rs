@@ -20,6 +20,7 @@ pub(super) const THREAD_LIST_MAX_LIMIT: usize = 100;
 const CODEX_TUI_CLIENT_NAME: &str = "codex-tui";
 const THREAD_ROLLBACK_DEPRECATION_SUMMARY: &str =
     "thread/rollback is deprecated and will be removed soon";
+const BOOTSTRAP_IDENTITY_OPERATION_ID_MAX_BYTES: usize = 128;
 
 struct ThreadListFilters {
     model_providers: Option<Vec<String>>,
@@ -477,6 +478,93 @@ impl ThreadRequestProcessor {
         self.thread_unsubscribe_response_inner(params, request_id.connection_id)
             .await
             .map(|response| Some(response.into()))
+    }
+
+    pub(crate) async fn thread_bootstrap_identity_install(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: ThreadBootstrapIdentityInstallParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let response = self
+            .thread_bootstrap_identity_install_inner(request_id, params)
+            .await?;
+        Ok(Some(response.into()))
+    }
+
+    async fn thread_bootstrap_identity_install_inner(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: ThreadBootstrapIdentityInstallParams,
+    ) -> Result<ThreadBootstrapIdentityInstallResponse, JSONRPCErrorError> {
+        if params.operation_id.is_empty()
+            || params.operation_id.len() > BOOTSTRAP_IDENTITY_OPERATION_ID_MAX_BYTES
+            || !params
+                .operation_id
+                .bytes()
+                .all(|byte| (0x20..=0x7e).contains(&byte))
+        {
+            return Err(invalid_request(
+                "operationId must contain 1 to 128 printable ASCII bytes",
+            ));
+        }
+        let envelope = codex_core::BootstrapIdentityEnvelope::try_from(params.envelope.clone())
+            .map_err(|_| {
+                invalid_request(
+                    "envelope must contain 1 to 8192 UTF-8 bytes, no NUL character, and no bootstrap-identity closing marker",
+                )
+            })?;
+
+        let thread_id = ThreadId::from_string(&params.thread_id)
+            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        if self
+            .pending_thread_unloads
+            .lock()
+            .await
+            .contains(&thread_id)
+        {
+            return Err(invalid_request(format!("thread {thread_id} is unloading")));
+        }
+        let live_thread = self
+            .thread_manager
+            .lock_live_thread(thread_id)
+            .await
+            .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
+        let conversation = Arc::clone(live_thread.thread());
+        let thread_state = self
+            .thread_state_manager
+            .thread_state_if_present(thread_id)
+            .await
+            .ok_or_else(|| invalid_request(format!("thread listener not found: {thread_id}")))?;
+        let (listener_command_tx, expected_listener_generation) = {
+            let state = thread_state.lock().await;
+            state
+                .bootstrap_identity_install_target(&conversation)
+                .ok_or_else(|| {
+                    invalid_request(format!("thread listener is not running: {thread_id}"))
+                })?
+        };
+
+        let (completion_tx, completion_rx) = oneshot::channel();
+        listener_command_tx
+            .send(ThreadListenerCommand::InstallBootstrapIdentity {
+                requesting_connection_id: request_id.connection_id,
+                expected_listener_generation,
+                expected_thread: Arc::clone(&conversation),
+                envelope,
+                completion_tx,
+            })
+            .map_err(|_| invalid_request(format!("thread listener is closed: {thread_id}")))?;
+        let completion = completion_rx
+            .await
+            .map_err(|_| invalid_request(format!("thread listener is closed: {thread_id}")))?
+            .map_err(|err| invalid_request(err.to_string()))?;
+
+        Ok(ThreadBootstrapIdentityInstallResponse {
+            thread_id: params.thread_id,
+            operation_id: params.operation_id,
+            envelope_sha256: completion.receipt.envelope_sha256,
+            listener_generation: completion.listener_generation,
+        })
     }
 
     pub(crate) async fn thread_resume(

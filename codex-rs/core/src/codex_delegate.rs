@@ -169,6 +169,7 @@ pub(crate) async fn run_codex_thread_interactive(
     let pending_mcp_invocations =
         Arc::new(Mutex::new(HashMap::<String, PendingMcpInvocation>::new()));
     let caller_io = SessionIo {
+        session: Arc::downgrade(&session),
         tx_sub: tx_ops,
         rx_event: rx_sub,
         agent_status: io.agent_status.clone(),
@@ -278,10 +279,12 @@ pub(crate) async fn run_codex_thread_one_shot(
     // receiver to close it immediately.
     let (tx_closed, rx_closed) = async_channel::bounded(SUBMISSION_CHANNEL_CAPACITY);
     drop(rx_closed);
+    let session_weak = Arc::downgrade(&session);
 
     Ok((
         session,
         SessionIo {
+            session: session_weak,
             rx_event: rx_bridge,
             tx_sub: tx_closed,
             agent_status,
