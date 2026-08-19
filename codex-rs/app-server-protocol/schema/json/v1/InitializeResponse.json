@@ -4,6 +4,26 @@
     "AbsolutePathBuf": {
       "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
       "type": "string"
+    },
+    "ThreadBootstrapIdentityCapabilityV1": {
+      "additionalProperties": false,
+      "properties": {
+        "maxEnvelopeBytes": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "protocolVersion": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "maxEnvelopeBytes",
+        "protocolVersion"
+      ],
+      "type": "object"
     }
   },
   "properties": {
@@ -22,6 +42,16 @@
     "platformOs": {
       "description": "Operating system for the running app-server target, for example `\"macos\"`, `\"linux\"`, or `\"windows\"`.",
       "type": "string"
+    },
+    "threadBootstrapIdentity": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ThreadBootstrapIdentityCapabilityV1"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "userAgent": {
       "type": "string"

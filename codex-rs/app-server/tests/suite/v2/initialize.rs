@@ -59,12 +59,22 @@ async fn initialize_uses_client_info_name_as_originator() -> Result<()> {
         codex_home: response_codex_home,
         platform_family,
         platform_os,
+        thread_bootstrap_identity,
     } = to_response::<InitializeResponse>(response)?;
 
     assert!(user_agent.starts_with("codex_vscode/"));
     assert_eq!(response_codex_home, expected_codex_home);
     assert_eq!(platform_family, std::env::consts::FAMILY);
     assert_eq!(platform_os, std::env::consts::OS);
+    assert_eq!(
+        thread_bootstrap_identity,
+        Some(
+            codex_app_server_protocol::ThreadBootstrapIdentityCapabilityV1 {
+                protocol_version: 1,
+                max_envelope_bytes: 8192,
+            }
+        )
+    );
     Ok(())
 }
 
@@ -171,6 +181,7 @@ async fn initialize_respects_originator_override_env_var() -> Result<()> {
         codex_home: response_codex_home,
         platform_family,
         platform_os,
+        thread_bootstrap_identity: _,
     } = to_response::<InitializeResponse>(response)?;
 
     assert!(user_agent.starts_with("codex_originator_via_env_var/"));

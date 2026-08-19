@@ -73,6 +73,52 @@ fn test_absolute_path() -> AbsolutePathBuf {
 }
 
 #[test]
+fn thread_bootstrap_identity_install_params_are_strict_and_camel_case() {
+    let params = ThreadBootstrapIdentityInstallParams {
+        thread_id: "0198f0ef-7f84-7e43-bc3b-9cd218724877".to_string(),
+        operation_id: "blob-bootstrap-1".to_string(),
+        envelope: "identity-envelope".to_string(),
+    };
+
+    assert_eq!(
+        serde_json::to_value(&params).expect("serialize params"),
+        json!({
+            "threadId": "0198f0ef-7f84-7e43-bc3b-9cd218724877",
+            "operationId": "blob-bootstrap-1",
+            "envelope": "identity-envelope",
+        })
+    );
+    assert!(
+        serde_json::from_value::<ThreadBootstrapIdentityInstallParams>(json!({
+            "threadId": "0198f0ef-7f84-7e43-bc3b-9cd218724877",
+            "operationId": "blob-bootstrap-1",
+            "envelope": "identity-envelope",
+            "unexpected": true,
+        }))
+        .is_err()
+    );
+
+    assert!(
+        serde_json::from_value::<ThreadBootstrapIdentityInstallResponse>(json!({
+            "threadId": "0198f0ef-7f84-7e43-bc3b-9cd218724877",
+            "operationId": "blob-bootstrap-1",
+            "envelopeSha256": "f".repeat(64),
+            "listenerGeneration": 1,
+            "unexpected": true,
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<crate::ThreadBootstrapIdentityCapabilityV1>(json!({
+            "protocolVersion": 1,
+            "maxEnvelopeBytes": 8192,
+            "unexpected": true,
+        }))
+        .is_err()
+    );
+}
+
+#[test]
 fn external_agent_config_detect_response_defaults_connectors_for_older_servers() {
     let response = serde_json::from_value::<ExternalAgentConfigDetectResponse>(json!({
         "items": [],

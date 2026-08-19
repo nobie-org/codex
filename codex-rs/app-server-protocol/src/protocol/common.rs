@@ -514,6 +514,12 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadUnsubscribeResponse,
     },
+    #[experimental("thread/bootstrapIdentity/install")]
+    ThreadBootstrapIdentityInstall => "thread/bootstrapIdentity/install" {
+        params: v2::ThreadBootstrapIdentityInstallParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadBootstrapIdentityInstallResponse,
+    },
     #[experimental("thread/increment_elicitation")]
     /// Increment the thread-local out-of-band elicitation counter.
     ///

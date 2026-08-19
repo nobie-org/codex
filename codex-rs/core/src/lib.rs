@@ -28,6 +28,8 @@ mod compact_token_budget;
 mod config_lock;
 mod user_message_admission;
 pub use codex_thread::BackgroundTerminalInfo;
+pub use codex_thread::BootstrapIdentityInstallError;
+pub use codex_thread::BootstrapIdentityInstallReceipt;
 pub use codex_thread::CodexThread;
 pub use codex_thread::CodexThreadSettingsOverrides;
 pub use codex_thread::ThreadConfigSnapshot;

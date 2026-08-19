@@ -84,6 +84,7 @@ use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::SkillsExtraRootsSetParams;
 use codex_app_server_protocol::SkillsListParams;
 use codex_app_server_protocol::ThreadArchiveParams;
+use codex_app_server_protocol::ThreadBootstrapIdentityInstallParams;
 use codex_app_server_protocol::ThreadCompactStartParams;
 use codex_app_server_protocol::ThreadDeleteParams;
 use codex_app_server_protocol::ThreadForkParams;
@@ -566,6 +567,25 @@ impl TestAppServer {
     ) -> anyhow::Result<i64> {
         let params = Some(serde_json::to_value(params)?);
         self.send_request("thread/unsubscribe", params).await
+    }
+
+    /// Send a `thread/bootstrapIdentity/install` request.
+    pub async fn send_thread_bootstrap_identity_install_request(
+        &mut self,
+        params: ThreadBootstrapIdentityInstallParams,
+    ) -> anyhow::Result<i64> {
+        let params = Some(serde_json::to_value(params)?);
+        self.send_request("thread/bootstrapIdentity/install", params)
+            .await
+    }
+
+    /// Send a `thread/bootstrapIdentity/install` request with an untyped payload.
+    pub async fn send_raw_thread_bootstrap_identity_install_request(
+        &mut self,
+        params: serde_json::Value,
+    ) -> anyhow::Result<i64> {
+        self.send_request("thread/bootstrapIdentity/install", Some(params))
+            .await
     }
 
     /// Send a `thread/unarchive` JSON-RPC request.

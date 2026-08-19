@@ -1318,7 +1318,9 @@ async fn run_sampling_request(
     let turn_context = Arc::clone(&step_context.turn);
     let router = Arc::clone(&step_context.tool_router);
 
-    let base_instructions = sess.get_base_instructions().await;
+    let base_instructions = sess
+        .get_effective_base_instructions_for_provider_request()
+        .await;
 
     let tool_runtime = ToolCallRuntime::new(
         Arc::clone(&sess),

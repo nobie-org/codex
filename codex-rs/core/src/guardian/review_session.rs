@@ -1162,11 +1162,13 @@ mod tests {
             session.get_config().await.as_ref(),
             session.user_instructions().await,
         );
+        let session_weak = Arc::downgrade(&session);
 
         (
             GuardianReviewSession {
                 session,
                 io: SessionIo {
+                    session: session_weak,
                     tx_sub,
                     rx_event,
                     agent_status,

@@ -585,9 +585,7 @@ pub async fn set_thread_memory_mode(sess: &Arc<Session>, sub_id: String, mode: T
 }
 
 async fn shutdown_session_runtime(sess: &Arc<Session>) {
-    if let Some(startup_prewarm) = sess.take_session_startup_prewarm().await {
-        startup_prewarm.abort().await;
-    }
+    sess.take_session_startup_prewarms().await.abort().await;
     let _ = sess.conversation.shutdown().await;
     sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
     sess.services
@@ -709,6 +707,17 @@ pub(super) async fn submission_loop(
     let mut shutdown_received = false;
     while let Ok(sub) = rx_sub.recv().await {
         debug!(?sub, "Submission");
+        if let Err(err) = sess.admit_bootstrap_identity_work_for_op(&sub.op).await {
+            sess.send_event_raw(Event {
+                id: sub.id,
+                msg: EventMsg::Error(ErrorEvent {
+                    message: err.to_string(),
+                    codex_error_info: Some(CodexErrorInfo::BadRequest),
+                }),
+            })
+            .await;
+            continue;
+        }
         let dispatch_span = submission_dispatch_span(&sub);
         let should_exit = async {
             match sub.op.clone() {

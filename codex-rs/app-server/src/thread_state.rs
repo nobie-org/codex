@@ -7,6 +7,8 @@ use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadSettings;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnError;
+use codex_core::BootstrapIdentityInstallError;
+use codex_core::BootstrapIdentityInstallReceipt;
 use codex_core::CodexThread;
 use codex_core::ThreadConfigSnapshot;
 use codex_file_watcher::WatchRegistration;
@@ -26,12 +28,32 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
 use tokio::sync::Mutex;
+use tokio::sync::OwnedMutexGuard;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tracing::error;
 
 type PendingInterruptQueue = Vec<ConnectionRequestId>;
+
+fn next_listener_generation(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 { 1 } else { next }
+}
+
+pub(crate) fn bootstrap_identity_listener_receipt_is_current(
+    listener_generation: u64,
+    expected_listener_generation: u64,
+    current_listener_generation: u64,
+    listener_matches: bool,
+    thread_matches: bool,
+) -> bool {
+    listener_generation != 0
+        && expected_listener_generation == listener_generation
+        && current_listener_generation == listener_generation
+        && listener_matches
+        && thread_matches
+}
 
 pub(crate) struct PendingThreadResumeRequest {
     pub(crate) request_id: ConnectionRequestId,
@@ -77,6 +99,32 @@ pub(crate) enum ThreadListenerCommand {
         request_id: RequestId,
         completion_tx: oneshot::Sender<()>,
     },
+    InstallBootstrapIdentity {
+        requesting_connection_id: ConnectionId,
+        expected_listener_generation: u64,
+        expected_thread: Arc<CodexThread>,
+        envelope: String,
+        completion_tx: oneshot::Sender<
+            Result<BootstrapIdentityInstallCompletion, BootstrapIdentityListenerError>,
+        >,
+    },
+}
+
+pub(crate) struct BootstrapIdentityInstallCompletion {
+    pub(crate) receipt: BootstrapIdentityInstallReceipt,
+    pub(crate) listener_generation: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BootstrapIdentityListenerError {
+    #[error("thread listener generation is stale")]
+    StaleListener,
+    #[error("requesting connection is not subscribed to the thread")]
+    NotSubscribed,
+    #[error("thread is unloading")]
+    Unloading,
+    #[error(transparent)]
+    Install(#[from] BootstrapIdentityInstallError),
 }
 
 /// Per-conversation accumulation of the latest states e.g. error message while a turn runs.
@@ -122,7 +170,7 @@ impl ThreadState {
         if let Some(previous) = self.cancel_tx.replace(cancel_tx) {
             let _ = previous.send(());
         }
-        self.listener_generation = self.listener_generation.wrapping_add(1);
+        self.listener_generation = next_listener_generation(self.listener_generation);
         self.last_thread_settings = Some(thread_settings_baseline);
         let (listener_command_tx, listener_command_rx) = mpsc::unbounded_channel();
         self.listener_command_tx = Some(listener_command_tx);
@@ -149,6 +197,19 @@ impl ThreadState {
         &self,
     ) -> Option<mpsc::UnboundedSender<ThreadListenerCommand>> {
         self.listener_command_tx.clone()
+    }
+
+    pub(crate) fn bootstrap_identity_install_target(
+        &self,
+        conversation: &Arc<CodexThread>,
+    ) -> Option<(mpsc::UnboundedSender<ThreadListenerCommand>, u64)> {
+        if self.listener_generation == 0
+            || self.cancel_tx.is_none()
+            || !self.listener_matches(conversation)
+        {
+            return None;
+        }
+        Some((self.listener_command_tx()?, self.listener_generation))
     }
 
     pub(crate) fn active_turn_snapshot(&self) -> Option<Turn> {
@@ -245,6 +306,35 @@ mod tests {
         assert_eq!(results, vec![true, false, true, false]);
     }
 
+    #[test]
+    fn listener_generation_is_nonzero_even_after_wraparound() {
+        assert_eq!(next_listener_generation(0), 1);
+        assert_eq!(next_listener_generation(1), 2);
+        assert_eq!(next_listener_generation(u64::MAX), 1);
+    }
+
+    #[test]
+    fn bootstrap_identity_receipt_rejects_every_stale_listener_proof() {
+        assert!(bootstrap_identity_listener_receipt_is_current(
+            7, 7, 7, true, true
+        ));
+        assert!(!bootstrap_identity_listener_receipt_is_current(
+            0, 0, 0, true, true
+        ));
+        assert!(!bootstrap_identity_listener_receipt_is_current(
+            7, 6, 7, true, true
+        ));
+        assert!(!bootstrap_identity_listener_receipt_is_current(
+            7, 7, 8, true, true
+        ));
+        assert!(!bootstrap_identity_listener_receipt_is_current(
+            7, 7, 7, false, true
+        ));
+        assert!(!bootstrap_identity_listener_receipt_is_current(
+            7, 7, 7, true, false
+        ));
+    }
+
     fn thread_settings(model: &str) -> ThreadSettings {
         ThreadSettings {
             cwd: AbsolutePathBuf::from_absolute_path("/tmp").expect("absolute path"),
@@ -304,6 +394,10 @@ struct ThreadStateManagerInner {
     live_connections: HashMap<ConnectionId, ConnectionCapabilities>,
     threads: HashMap<ThreadId, ThreadEntry>,
     thread_ids_by_connection: HashMap<ConnectionId, HashSet<ThreadId>>,
+}
+
+pub(crate) struct StrictThreadSubscriptionGuard {
+    _state: OwnedMutexGuard<ThreadStateManagerInner>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -386,6 +480,36 @@ impl ThreadStateManager {
     pub(crate) async fn thread_state(&self, thread_id: ThreadId) -> Arc<Mutex<ThreadState>> {
         let mut state = self.state.lock().await;
         state.threads.entry(thread_id).or_default().state.clone()
+    }
+
+    pub(crate) async fn thread_state_if_present(
+        &self,
+        thread_id: ThreadId,
+    ) -> Option<Arc<Mutex<ThreadState>>> {
+        self.state
+            .lock()
+            .await
+            .threads
+            .get(&thread_id)
+            .map(|entry| Arc::clone(&entry.state))
+    }
+
+    pub(crate) async fn strict_thread_subscription_guard(
+        &self,
+        thread_id: ThreadId,
+        connection_id: ConnectionId,
+    ) -> Option<StrictThreadSubscriptionGuard> {
+        let state = Arc::clone(&self.state).lock_owned().await;
+        let subscribed = state.live_connections.contains_key(&connection_id)
+            && state
+                .threads
+                .get(&thread_id)
+                .is_some_and(|entry| entry.connection_ids.contains(&connection_id))
+            && state
+                .thread_ids_by_connection
+                .get(&connection_id)
+                .is_some_and(|thread_ids| thread_ids.contains(&thread_id));
+        subscribed.then_some(StrictThreadSubscriptionGuard { _state: state })
     }
 
     pub(crate) fn current_listener_command_tx(

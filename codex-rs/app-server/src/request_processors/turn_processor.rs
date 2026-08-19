@@ -1101,7 +1101,10 @@ impl TurnRequestProcessor {
             }),
         )
         .await
-        .map_err(|err| internal_error(format!("failed to start realtime conversation: {err}")))?;
+        .map_err(|err| match err.details() {
+            CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
+            _ => internal_error(format!("failed to start realtime conversation: {err}")),
+        })?;
         Ok(Some(ThreadRealtimeStartResponse::default()))
     }
 

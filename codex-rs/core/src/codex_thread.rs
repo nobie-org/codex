@@ -102,6 +102,23 @@ pub enum TryStartTurnIfIdleRejectionReason {
     Busy,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootstrapIdentityInstallReceipt {
+    pub envelope_sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BootstrapIdentityInstallError {
+    #[error("bootstrap identity was already installed")]
+    AlreadyInstalled,
+    #[error("bootstrap identity eligibility was consumed by prior work")]
+    IneligibleAfterWork,
+    #[error("bootstrap identity requires an idle thread")]
+    ThreadBusy,
+    #[error("bootstrap identity cannot be installed while realtime is active")]
+    RealtimeActive,
+}
+
 /// Rejection returned when an extension asks to start automatic idle work but
 /// the thread is not eligible to run it.
 #[derive(Debug)]
@@ -226,6 +243,13 @@ impl CodexThread {
 
     pub async fn submit(&self, op: Op) -> CodexResult<String> {
         self.io.submit(op).await
+    }
+
+    pub async fn install_bootstrap_identity(
+        &self,
+        envelope: String,
+    ) -> Result<BootstrapIdentityInstallReceipt, BootstrapIdentityInstallError> {
+        self.session.install_bootstrap_identity(envelope).await
     }
 
     /// Returns the session telemetry handle for thread-scoped production instrumentation.
@@ -501,6 +525,9 @@ impl CodexThread {
 
     /// Records a user-role session-prefix message without creating a new user turn boundary.
     pub(crate) async fn inject_user_message_without_turn(&self, message: String) {
+        self.session
+            .admit_direct_bootstrap_identity_aware_work()
+            .await;
         let item = ResponseItem::Message {
             id: None,
             role: "user".to_string(),
@@ -520,6 +547,10 @@ impl CodexThread {
                 "items must not be empty".to_string(),
             ));
         }
+
+        self.session
+            .admit_direct_bootstrap_identity_aware_work()
+            .await;
 
         let turn_context = self.session.new_default_turn().await;
         if self.session.reference_context_item().await.is_none() {

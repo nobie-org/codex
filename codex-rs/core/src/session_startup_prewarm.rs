@@ -29,6 +29,67 @@ pub(crate) struct SessionStartupPrewarmHandle {
     timeout: Duration,
 }
 
+pub(crate) struct SessionStartupAuthPrewarmHandle {
+    task: AbortOnDropHandle<()>,
+}
+
+pub(crate) struct SessionStartupGuardianPrewarmHandle {
+    task: AbortOnDropHandle<()>,
+}
+
+pub(crate) struct SessionStartupPrewarms {
+    pub(crate) websocket: Option<SessionStartupPrewarmHandle>,
+    pub(crate) auth: Option<SessionStartupAuthPrewarmHandle>,
+    pub(crate) guardian: Option<SessionStartupGuardianPrewarmHandle>,
+}
+
+impl SessionStartupAuthPrewarmHandle {
+    pub(crate) fn new(task: JoinHandle<()>) -> Self {
+        Self {
+            task: AbortOnDropHandle::new(task),
+        }
+    }
+
+    async fn abort(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+impl SessionStartupGuardianPrewarmHandle {
+    pub(crate) fn new(task: JoinHandle<()>) -> Self {
+        Self {
+            task: AbortOnDropHandle::new(task),
+        }
+    }
+
+    async fn abort(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+impl SessionStartupPrewarms {
+    pub(crate) async fn abort(self) {
+        let abort_websocket = async {
+            if let Some(websocket) = self.websocket {
+                websocket.abort().await;
+            }
+        };
+        let abort_auth = async {
+            if let Some(auth) = self.auth {
+                auth.abort().await;
+            }
+        };
+        let abort_guardian = async {
+            if let Some(guardian) = self.guardian {
+                guardian.abort().await;
+            }
+        };
+        tokio::join!(abort_websocket, abort_auth, abort_guardian);
+    }
+}
+
 pub(crate) enum SessionStartupPrewarmResolution {
     Cancelled,
     Ready(Box<ModelClientSession>),
@@ -187,11 +248,15 @@ impl Session {
             // Without websocket prewarm, resolve auth once so Agent Identity bootstrap can
             // register or engage this session's bearer fallback before the first user request.
             let model_client = self.services.model_client.clone();
-            tokio::spawn(async move {
+            let startup_auth_prewarm = tokio::spawn(async move {
                 if let Err(err) = model_client.prewarm_auth().await {
                     warn!("startup auth prewarm failed: {err:#}");
                 }
             });
+            self.set_session_startup_auth_prewarm(SessionStartupAuthPrewarmHandle::new(
+                startup_auth_prewarm,
+            ))
+            .await;
             return;
         }
 
@@ -261,17 +326,9 @@ async fn schedule_startup_prewarm_inner(
         /*status*/ None,
     );
     if routes_approval_to_guardian(&startup_turn_context) {
-        let guardian_session = Arc::clone(&session);
-        let guardian_parent_turn = Arc::clone(&startup_turn_context);
-        drop(tokio::spawn(async move {
-            if let Err(err) = guardian_session
-                .guardian_review_session
-                .initialize(Arc::clone(&guardian_session), guardian_parent_turn)
-                .await
-            {
-                warn!("failed to initialize guardian review session: {err:#}");
-            }
-        }));
+        session
+            .schedule_session_startup_guardian_prewarm(Arc::clone(&startup_turn_context))
+            .await;
     }
     let startup_cancellation_token = CancellationToken::new();
     let built_tools_started_at = Instant::now();

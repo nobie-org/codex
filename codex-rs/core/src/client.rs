@@ -519,6 +519,32 @@ impl ModelClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = websocket_session;
     }
 
+    pub(crate) fn invalidate_cached_websocket_session(&self) {
+        self.store_cached_websocket_session(WebsocketSession::default());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_cached_websocket_warmup_for_test(&self) {
+        self.store_cached_websocket_session(WebsocketSession {
+            last_response_from_untraced_warmup: true,
+            ..WebsocketSession::default()
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_websocket_session_is_empty_for_test(&self) -> bool {
+        let cached = self
+            .state
+            .cached_websocket_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cached.connection.is_none()
+            && cached.last_request.is_none()
+            && cached.last_response_rx.is_none()
+            && !cached.last_response_from_untraced_warmup
+            && !cached.connection_reused()
+    }
+
     pub(crate) fn force_http_fallback(
         &self,
         session_telemetry: &SessionTelemetry,
