@@ -8,10 +8,20 @@ const BOOTSTRAP_IDENTITY_CLOSE: &str = "\n</blob-bootstrap-identity-v1>";
 const BOOTSTRAP_IDENTITY_CLOSE_TAG: &str = "</blob-bootstrap-identity-v1>";
 
 /// Opaque bootstrap identity admitted by core after all wire bounds are checked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BootstrapIdentityEnvelope {
     text: String,
     sha256: String,
+}
+
+impl std::fmt::Debug for BootstrapIdentityEnvelope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BootstrapIdentityEnvelope")
+            .field("byte_len", &self.text.len())
+            .field("sha256", &self.sha256)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,5 +113,6 @@ mod tests {
             admitted.render(),
             "\n\n<blob-bootstrap-identity-v1>\nidentity\n</blob-bootstrap-identity-v1>"
         );
+        assert!(!format!("{admitted:?}").contains("identity"));
     }
 }

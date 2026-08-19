@@ -138,6 +138,18 @@ impl SessionState {
         self.history.set_token_info(info);
     }
 
+    pub(crate) fn set_estimated_active_token_usage(
+        &mut self,
+        estimated: i64,
+        model_context_window: Option<i64>,
+    ) {
+        self.history.set_estimated_active_token_usage(
+            estimated,
+            self.server_reasoning_included,
+            model_context_window,
+        );
+    }
+
     pub(crate) fn set_reference_context_item(&mut self, item: Option<TurnContextItem>) {
         self.history.set_reference_context_item(item);
     }

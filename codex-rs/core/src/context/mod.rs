@@ -41,6 +41,8 @@ pub(crate) use approved_command_prefix_saved::APPROVED_COMMAND_PREFIX_SAVED_MESS
 pub(crate) use approved_command_prefix_saved::ApprovedCommandPrefixSaved;
 pub(crate) use apps_instructions::AppsInstructions;
 pub(crate) use available_plugins_instructions::AvailablePluginsInstructions;
+#[cfg(test)]
+pub(crate) use bootstrap_identity::BOOTSTRAP_IDENTITY_MAX_ENVELOPE_BYTES;
 pub use bootstrap_identity::BootstrapIdentityEnvelope;
 pub(crate) use bootstrap_identity::BootstrapIdentityEnvelopeError;
 pub(crate) use codex_context_fragments::AdditionalContextDeveloperFragment;

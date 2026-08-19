@@ -419,13 +419,13 @@ enum BootstrapIdentityWorkAdmission {
 fn bootstrap_identity_work_admission(op: &Op) -> BootstrapIdentityWorkAdmission {
     match op {
         Op::Interrupt
-        | Op::CleanBackgroundTerminals
         | Op::ThreadSettings { .. }
         | Op::SetThreadMemoryMode { .. }
         | Op::RealtimeConversationListVoices
         | Op::Shutdown => BootstrapIdentityWorkAdmission::NoNewWork,
         Op::RealtimeConversationStart(_) => BootstrapIdentityWorkAdmission::Realtime,
-        Op::RealtimeConversationAudio(_)
+        Op::CleanBackgroundTerminals
+        | Op::RealtimeConversationAudio(_)
         | Op::RealtimeConversationText(_)
         | Op::RealtimeConversationSpeech(_)
         | Op::RealtimeConversationClose
@@ -446,6 +446,27 @@ fn bootstrap_identity_work_admission(op: &Op) -> BootstrapIdentityWorkAdmission 
         | Op::RefreshMcpServers => BootstrapIdentityWorkAdmission::IdentityAware,
         // Op is non-exhaustive. New operations are work until explicitly proven inert.
         _ => BootstrapIdentityWorkAdmission::IdentityAware,
+    }
+}
+
+fn provider_request_base_instructions(
+    state: &SessionState,
+) -> (BaseInstructions, Option<BaseInstructions>) {
+    let base = &state.session_configuration.base_instructions;
+    match &state.bootstrap_identity {
+        BootstrapIdentityState::Installed(envelope) => {
+            let rendered = envelope.render();
+            let mut text = String::with_capacity(base.len() + rendered.len());
+            text.push_str(base);
+            text.push_str(&rendered);
+            (
+                BaseInstructions { text },
+                Some(BaseInstructions { text: base.clone() }),
+            )
+        }
+        BootstrapIdentityState::Eligible | BootstrapIdentityState::IneligibleAfterWork => {
+            (BaseInstructions { text: base.clone() }, None)
+        }
     }
 }
 
@@ -1308,8 +1329,18 @@ impl Session {
         &self,
         turn_context: &TurnContext,
     ) -> Option<i64> {
-        let history = self.clone_history().await;
-        history.estimate_token_count(turn_context)
+        let state = self.state.lock().await;
+        match &state.bootstrap_identity {
+            BootstrapIdentityState::Installed(_) => {
+                let base_instructions = provider_request_base_instructions(&state).0;
+                state
+                    .history
+                    .estimate_token_count_with_base_instructions(&base_instructions)
+            }
+            BootstrapIdentityState::Eligible | BootstrapIdentityState::IneligibleAfterWork => {
+                state.history.estimate_token_count(turn_context)
+            }
+        }
     }
 
     pub(crate) async fn get_base_instructions(&self) -> BaseInstructions {
@@ -1331,22 +1362,7 @@ impl Session {
         &self,
     ) -> (BaseInstructions, Option<BaseInstructions>) {
         let state = self.state.lock().await;
-        let base = &state.session_configuration.base_instructions;
-        match &state.bootstrap_identity {
-            BootstrapIdentityState::Installed(envelope) => {
-                let rendered = envelope.render();
-                let mut text = String::with_capacity(base.len() + rendered.len());
-                text.push_str(base);
-                text.push_str(&rendered);
-                (
-                    BaseInstructions { text },
-                    Some(BaseInstructions { text: base.clone() }),
-                )
-            }
-            BootstrapIdentityState::Eligible | BootstrapIdentityState::IneligibleAfterWork => {
-                (BaseInstructions { text: base.clone() }, None)
-            }
-        }
+        provider_request_base_instructions(&state)
     }
 
     fn admit_bootstrap_identity_work(
@@ -1436,10 +1452,31 @@ impl Session {
         let BootstrapIdentityState::Installed(envelope) = &state.bootstrap_identity else {
             unreachable!("bootstrap identity was just installed");
         };
+        let envelope_sha256 = envelope.sha256().to_string();
+        // Installation changes the provider prompt. Publish every derived token view while
+        // admission is still excluded so the receipt cannot race a first-turn compact or
+        // analytics read that was computed from the ordinary instructions.
+        let effective_base_instructions = provider_request_base_instructions(&state).0;
+        if let Some(estimated_total_tokens) = state
+            .history
+            .estimate_token_count_with_base_instructions(&effective_base_instructions)
+        {
+            state.set_estimated_active_token_usage(
+                estimated_total_tokens,
+                /*model_context_window*/ None,
+            );
+            if matches!(
+                state
+                    .session_configuration
+                    .original_config_do_not_use
+                    .model_auto_compact_token_limit_scope,
+                AutoCompactTokenLimitScope::BodyAfterPrefix
+            ) {
+                state.set_auto_compact_window_estimated_prefill(estimated_total_tokens);
+            }
+        }
         drop(active_turn);
-        Ok(BootstrapIdentityInstallReceipt {
-            envelope_sha256: envelope.sha256().to_string(),
-        })
+        Ok(BootstrapIdentityInstallReceipt { envelope_sha256 })
     }
 
     // Merges connector IDs into the session-level explicit connector selection.
@@ -4039,27 +4076,10 @@ impl Session {
         };
         {
             let mut state = self.state.lock().await;
-            let mut info = state.token_info().unwrap_or(TokenUsageInfo {
-                total_token_usage: TokenUsage::default(),
-                last_token_usage: TokenUsage::default(),
-                model_context_window: None,
-            });
-
-            info.last_token_usage = TokenUsage {
-                input_tokens: 0,
-                cached_input_tokens: 0,
-                cache_write_input_tokens: 0,
-                output_tokens: 0,
-                reasoning_output_tokens: 0,
-                total_tokens: estimated_total_tokens.max(0),
-                codex_rollout_budget_units: None,
-            };
-
-            if let Some(model_context_window) = turn_context.model_context_window() {
-                info.model_context_window = Some(model_context_window);
-            }
-
-            state.set_token_info(Some(info));
+            state.set_estimated_active_token_usage(
+                estimated_total_tokens,
+                turn_context.model_context_window(),
+            );
         }
         self.set_auto_compact_window_estimated_prefill_for_scope(
             turn_context,

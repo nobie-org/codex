@@ -2664,14 +2664,7 @@ async fn recompute_token_usage_uses_effective_provider_instructions() {
 
     session.recompute_token_usage(&turn_context).await;
 
-    let actual_tokens = session
-        .state
-        .lock()
-        .await
-        .token_info()
-        .expect("token info")
-        .last_token_usage
-        .total_tokens;
+    let actual_tokens = session.get_total_token_usage().await;
     assert_eq!(actual_tokens, expected_tokens.max(0));
 }
 
@@ -11786,6 +11779,88 @@ async fn bootstrap_identity_is_one_shot_and_prior_work_never_becomes_eligible_ag
             .await,
         Err(crate::codex_thread::BootstrapIdentityInstallError::IneligibleAfterWork)
     );
+}
+
+#[tokio::test]
+async fn cleaning_background_terminals_irreversibly_closes_install_eligibility() {
+    assert_eq!(
+        bootstrap_identity_work_admission(&Op::CleanBackgroundTerminals),
+        BootstrapIdentityWorkAdmission::IdentityAware,
+        "the shared submit and session-loop gates must classify process cleanup as work"
+    );
+
+    let (session, _turn_context) = make_session_and_context().await;
+    session
+        .admit_bootstrap_identity_work_for_op(&Op::CleanBackgroundTerminals)
+        .await
+        .expect("admit background terminal cleanup");
+    assert_eq!(
+        session
+            .install_bootstrap_identity(admitted_bootstrap_identity("too-late"))
+            .await,
+        Err(crate::codex_thread::BootstrapIdentityInstallError::IneligibleAfterWork)
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_install_atomically_publishes_max_envelope_accounting_and_prefill() {
+    let (session, mut turn_context) = make_session_and_context().await;
+    Arc::make_mut(&mut turn_context.config).model_auto_compact_token_limit_scope =
+        AutoCompactTokenLimitScope::BodyAfterPrefix;
+    turn_context.model_info.context_window = Some(1);
+    {
+        let mut state = session.state.lock().await;
+        let historical_suffix = user_message("historical resumed suffix");
+        state.record_items(
+            std::slice::from_ref(&historical_suffix),
+            turn_context.model_info.truncation_policy.into(),
+        );
+        Arc::make_mut(&mut state.session_configuration.original_config_do_not_use)
+            .model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::BodyAfterPrefix;
+    }
+
+    let envelope = "x".repeat(crate::context::BOOTSTRAP_IDENTITY_MAX_ENVELOPE_BYTES);
+    session
+        .install_bootstrap_identity(admitted_bootstrap_identity(envelope))
+        .await
+        .expect("install maximum-size bootstrap identity");
+
+    let effective = session
+        .get_effective_base_instructions_for_provider_request()
+        .await;
+    let history = session.clone_history().await;
+    let expected = history
+        .estimate_token_count_with_base_instructions(&effective)
+        .expect("effective prompt estimate");
+    assert_eq!(
+        session.get_estimated_token_count(&turn_context).await,
+        Some(expected),
+        "estimated count must use the effective provider prompt"
+    );
+    let (active_context_tokens, prefill_input_tokens) = {
+        let state = session.state.lock().await;
+        (
+            state.get_total_token_usage(state.server_reasoning_included()),
+            state.auto_compact_window_snapshot().prefill_input_tokens,
+        )
+    };
+    assert_eq!(
+        active_context_tokens, expected,
+        "active token accounting must be complete before receipt"
+    );
+    assert_eq!(
+        prefill_input_tokens,
+        Some(expected),
+        "body-after-prefix prefill must be published in the install critical section"
+    );
+
+    let token_status =
+        super::context_window::context_window_token_status(&session, &turn_context).await;
+    assert!(
+        token_status.token_limit_reached,
+        "the first pre-sampling compaction decision must include the installed identity"
+    );
+    assert_eq!(token_status.active_context_tokens, expected);
 }
 
 #[tokio::test]

@@ -89,6 +89,10 @@ fn thread_bootstrap_identity_install_params_are_strict_and_camel_case() {
         })
     );
     assert!(
+        !format!("{params:?}").contains("identity-envelope"),
+        "request debug output must redact the envelope"
+    );
+    assert!(
         serde_json::from_value::<ThreadBootstrapIdentityInstallParams>(json!({
             "threadId": "0198f0ef-7f84-7e43-bc3b-9cd218724877",
             "operationId": "blob-bootstrap-1",

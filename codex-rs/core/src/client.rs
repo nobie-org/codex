@@ -138,6 +138,8 @@ use codex_response_debug_context::extract_response_debug_context;
 use codex_response_debug_context::extract_response_debug_context_from_api_error;
 use codex_response_debug_context::telemetry_api_error_message;
 use codex_response_debug_context::telemetry_transport_error_message;
+use sha2::Digest;
+use sha2::Sha256;
 
 pub const OPENAI_BETA_HEADER: &str = "OpenAI-Beta";
 pub const X_CODEX_INSTALLATION_ID_HEADER: &str = "x-codex-installation-id";
@@ -286,92 +288,95 @@ pub struct ModelClientSession {
     turn_state: Arc<OnceLock<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct LastResponse {
     response_id: String,
-    items_added: Vec<ResponseItem>,
+    item_sha256: Vec<[u8; 32]>,
 }
 
-#[derive(Debug, Default)]
+impl std::fmt::Debug for LastResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LastResponse")
+            .field("has_response_id", &!self.response_id.is_empty())
+            .field("items_added", &self.item_sha256.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WebsocketRequestComparison {
+    properties_sha256: [u8; 32],
+    input_item_sha256: Vec<[u8; 32]>,
+}
+
+impl std::fmt::Debug for WebsocketRequestComparison {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebsocketRequestComparison")
+            .field("input_items", &self.input_item_sha256.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WebsocketRequestComparison {
+    /// Builds the minimum state needed to prove that a later request extends this one.
+    /// Callers pass the trace-safe request projection, so even the temporary value being
+    /// fingerprinted contains ordinary instructions rather than bootstrap identity.
+    fn from_redacted_request(request: &ResponsesApiRequest) -> Option<Self> {
+        let mut properties = request.clone();
+        properties.input.clear();
+        // These fields affect delivery/telemetry, not the context addressed by
+        // `previous_response_id`, matching the previous typed comparison law.
+        properties.stream_options = None;
+        properties.client_metadata = None;
+        let properties_sha256 = serialized_sha256(&properties)?;
+        let input_item_sha256 = request
+            .input
+            .iter()
+            .map(response_item_sha256)
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            properties_sha256,
+            input_item_sha256,
+        })
+    }
+}
+
+fn serialized_sha256<T: serde::Serialize>(value: &T) -> Option<[u8; 32]> {
+    let encoded = serde_json::to_vec(value).ok()?;
+    Some(Sha256::digest(encoded).into())
+}
+
+fn response_item_sha256(item: &ResponseItem) -> Option<[u8; 32]> {
+    let mut normalized = item.clone();
+    normalized.clear_internal_chat_message_metadata_passthrough();
+    serialized_sha256(&normalized)
+}
+
+#[derive(Default)]
 struct WebsocketSession {
     connection: Option<ApiWebSocketConnection>,
-    last_request: Option<ResponsesApiRequest>,
+    last_request_comparison: Option<WebsocketRequestComparison>,
     last_response_rx: Option<oneshot::Receiver<LastResponse>>,
     last_response_from_untraced_warmup: bool,
     connection_reused: StdMutex<bool>,
 }
 
-// This is intentionally not a `PartialEq` implementation: request equality includes `input` and
-// `client_metadata`, while websocket reuse compares the input separately and ignores metadata.
-// Keep the destructuring exhaustive so new request fields require an explicit reuse decision.
-fn responses_request_properties_match(
-    previous: &ResponsesApiRequest,
-    current: &ResponsesApiRequest,
-) -> bool {
-    let ResponsesApiRequest {
-        model: previous_model,
-        instructions: previous_instructions,
-        input: _,
-        tools: previous_tools,
-        tool_choice: previous_tool_choice,
-        parallel_tool_calls: previous_parallel_tool_calls,
-        reasoning: previous_reasoning,
-        store: previous_store,
-        stream: previous_stream,
-        stream_options: _,
-        include: previous_include,
-        service_tier: previous_service_tier,
-        prompt_cache_key: previous_prompt_cache_key,
-        text: previous_text,
-        client_metadata: _,
-    } = previous;
-    let ResponsesApiRequest {
-        model: current_model,
-        instructions: current_instructions,
-        input: _,
-        tools: current_tools,
-        tool_choice: current_tool_choice,
-        parallel_tool_calls: current_parallel_tool_calls,
-        reasoning: current_reasoning,
-        store: current_store,
-        stream: current_stream,
-        stream_options: _,
-        include: current_include,
-        service_tier: current_service_tier,
-        prompt_cache_key: current_prompt_cache_key,
-        text: current_text,
-        client_metadata: _,
-    } = current;
-
-    previous_model == current_model
-        && previous_instructions == current_instructions
-        && previous_tools == current_tools
-        && previous_tool_choice == current_tool_choice
-        && previous_parallel_tool_calls == current_parallel_tool_calls
-        && previous_reasoning == current_reasoning
-        && previous_store == current_store
-        && previous_stream == current_stream
-        // Stream options control delivery for this response, not the context
-        // referenced by `previous_response_id`.
-        && previous_include == current_include
-        && previous_service_tier == current_service_tier
-        && previous_prompt_cache_key == current_prompt_cache_key
-        && previous_text == current_text
-}
-
-fn response_items_equal_ignoring_internal_metadata(
-    previous: &ResponseItem,
-    current: &ResponseItem,
-) -> bool {
-    if previous == current {
-        return true;
+impl std::fmt::Debug for WebsocketSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebsocketSession")
+            .field("has_connection", &self.connection.is_some())
+            .field("last_request_comparison", &self.last_request_comparison)
+            .field("has_last_response", &self.last_response_rx.is_some())
+            .field(
+                "last_response_from_untraced_warmup",
+                &self.last_response_from_untraced_warmup,
+            )
+            .field("connection_reused", &self.connection_reused())
+            .finish()
     }
-
-    let mut previous = previous.clone();
-    previous.clear_internal_chat_message_metadata_passthrough();
-    let mut current = current.clone();
-    current.clear_internal_chat_message_metadata_passthrough();
-    previous == current
 }
 
 impl WebsocketSession {
@@ -539,7 +544,7 @@ impl ModelClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cached.connection.is_none()
-            && cached.last_request.is_none()
+            && cached.last_request_comparison.is_none()
             && cached.last_response_rx.is_none()
             && !cached.last_response_from_untraced_warmup
             && !cached.connection_reused()
@@ -1217,7 +1222,7 @@ impl ModelClientSession {
 
     fn reset_websocket_session(&mut self) {
         self.websocket_session.connection = None;
-        self.websocket_session.last_request = None;
+        self.websocket_session.last_request_comparison = None;
         self.websocket_session.last_response_rx = None;
         self.websocket_session.last_response_from_untraced_warmup = false;
         self.websocket_session
@@ -1264,36 +1269,40 @@ impl ModelClientSession {
     /// We only reuse an incremental input delta when non-input request fields are unchanged and
     /// `input` is a strict extension of the previous known input. Server-returned output items
     /// are treated as part of the baseline so we do not resend them.
-    fn get_incremental_items(
+    fn get_incremental_start(
         &self,
         request: &ResponsesApiRequest,
+        request_comparison: &WebsocketRequestComparison,
         last_response: Option<&LastResponse>,
         allow_empty_delta: bool,
-    ) -> Option<Vec<ResponseItem>> {
-        let previous_request = self.websocket_session.last_request.as_ref()?;
-        if !responses_request_properties_match(previous_request, request) {
+    ) -> Option<usize> {
+        let previous_request = self.websocket_session.last_request_comparison.as_ref()?;
+        if previous_request.properties_sha256 != request_comparison.properties_sha256 {
             trace!("incremental request failed, websocket reuse properties didn't match");
             return None;
         }
 
-        let response_items =
-            last_response.map_or(&[][..], |response| response.items_added.as_slice());
+        let response_item_sha256 = last_response
+            .map(|response| response.item_sha256.as_slice())
+            .unwrap_or_default();
         let previous_items_len = previous_request
-            .input
+            .input_item_sha256
             .len()
-            .checked_add(response_items.len())?;
-        let Some((request_items_to_compare, incremental_items)) =
-            request.input.split_at_checked(previous_items_len)
+            .checked_add(response_item_sha256.len())?;
+        let Some((request_items_to_compare, incremental_items)) = request_comparison
+            .input_item_sha256
+            .split_at_checked(previous_items_len)
         else {
             trace!("incremental request failed, incompatible request length");
             return None;
         };
-        let previous_items = previous_request.input.iter().chain(response_items);
+        let previous_items = previous_request
+            .input_item_sha256
+            .iter()
+            .chain(response_item_sha256);
         if !previous_items
             .zip(request_items_to_compare)
-            .all(|(previous, current)| {
-                response_items_equal_ignoring_internal_metadata(previous, current)
-            })
+            .all(|(previous, current)| previous == current)
         {
             trace!("incremental request failed, items didn't match");
             return None;
@@ -1301,7 +1310,8 @@ impl ModelClientSession {
         if !allow_empty_delta && incremental_items.is_empty() {
             return None;
         }
-        Some(incremental_items.to_vec())
+        request.input.get(previous_items_len..)?;
+        Some(previous_items_len)
     }
 
     fn get_last_response(&mut self) -> Option<LastResponse> {
@@ -1317,14 +1327,19 @@ impl ModelClientSession {
     fn prepare_websocket_request(
         &mut self,
         request: &ResponsesApiRequest,
-    ) -> (Option<(String, Vec<ResponseItem>)>, bool) {
+        request_comparison: Option<&WebsocketRequestComparison>,
+    ) -> (Option<(String, usize)>, bool) {
         let Some(last_response) = self.get_last_response() else {
+            return (None, false);
+        };
+        let Some(request_comparison) = request_comparison else {
             return (None, false);
         };
         let previous_response_id_from_untraced_warmup =
             self.websocket_session.last_response_from_untraced_warmup;
-        let Some(incremental_items) = self.get_incremental_items(
+        let Some(incremental_start) = self.get_incremental_start(
             request,
+            request_comparison,
             Some(&last_response),
             /*allow_empty_delta*/ true,
         ) else {
@@ -1337,7 +1352,7 @@ impl ModelClientSession {
         }
 
         (
-            Some((last_response.response_id, incremental_items)),
+            Some((last_response.response_id, incremental_start)),
             previous_response_id_from_untraced_warmup,
         )
     }
@@ -1415,7 +1430,7 @@ impl ModelClientSession {
         };
 
         if needs_new {
-            self.websocket_session.last_request = None;
+            self.websocket_session.last_request_comparison = None;
             self.websocket_session.last_response_rx = None;
             self.websocket_session.last_response_from_untraced_warmup = false;
             let new_conn = match self
@@ -1667,6 +1682,9 @@ impl ModelClientSession {
                 service_tier.clone(),
                 responses_metadata,
             )?;
+            let request_comparison = WebsocketRequestComparison::from_redacted_request(
+                trace_request.as_ref().unwrap_or(&request),
+            );
             if let Some(trace_request) = &mut trace_request {
                 self.client
                     .prepare_response_items_for_request(&mut trace_request.input);
@@ -1720,7 +1738,7 @@ impl ModelClientSession {
             }
 
             let (incremental_request, previous_response_id_from_untraced_warmup) =
-                self.prepare_websocket_request(&request);
+                self.prepare_websocket_request(&request, request_comparison.as_ref());
             let inference_trace_attempt = if warmup {
                 // Prewarm sends `generate=false`; it is connection setup, not a
                 // model inference attempt that should appear in rollout traces.
@@ -1735,10 +1753,13 @@ impl ModelClientSession {
                 inference_trace_attempt.record_started(trace_request.as_ref().unwrap_or(&request));
             }
 
-            let (previous_response_id, mut incremental_items) = match incremental_request {
-                Some((response_id, items)) => (Some(response_id), Some(items)),
+            let (previous_response_id, incremental_start) = match incremental_request {
+                Some((response_id, start)) => (Some(response_id), Some(start)),
                 None => (None, None),
             };
+            let mut incremental_items = incremental_start
+                .and_then(|start| request.input.get(start..))
+                .map(<[_]>::to_vec);
             let original_item_ids = if let Some(incremental_items) = &mut incremental_items {
                 self.client
                     .prepare_response_items_for_request(incremental_items);
@@ -1766,9 +1787,11 @@ impl ModelClientSession {
             let mut ws_request = ResponsesWsRequest::ResponseCreate(ws_payload);
             stamp_ws_stream_request_start_ms(&mut ws_request);
             let trace_ws_request = trace_request.as_ref().map(|trace_request| {
+                let trace_incremental_items =
+                    incremental_start.and_then(|start| trace_request.input.get(start..));
                 let trace_ws_payload = ResponseCreateWsRequest {
                     previous_response_id,
-                    input: incremental_items.as_deref().unwrap_or(&trace_request.input),
+                    input: trace_incremental_items.unwrap_or(&trace_request.input),
                     generate: if warmup { Some(false) } else { None },
                     client_metadata: response_create_client_metadata(
                         Some(client_metadata.clone()),
@@ -1803,7 +1826,7 @@ impl ModelClientSession {
                     item.set_id(original_item_id);
                 }
             }
-            self.websocket_session.last_request = Some(request);
+            self.websocket_session.last_request_comparison = request_comparison;
             self.websocket_session.last_response_from_untraced_warmup = warmup;
             let stream_result = stream_result.map_err(|err| {
                 let response_debug_context = extract_response_debug_context_from_api_error(&err);
@@ -1875,7 +1898,7 @@ impl ModelClientSession {
         if !self.client.responses_websocket_enabled() {
             return Ok(());
         }
-        if self.websocket_session.last_request.is_some() {
+        if self.websocket_session.last_request_comparison.is_some() {
             return Ok(());
         }
 
@@ -2146,10 +2169,15 @@ where
                         &token_usage,
                         &items_added,
                     );
-                    if let Some(sender) = tx_last_response.take() {
+                    if let Some(sender) = tx_last_response.take()
+                        && let Some(item_sha256) = items_added
+                            .iter()
+                            .map(response_item_sha256)
+                            .collect::<Option<Vec<_>>>()
+                    {
                         let _ = sender.send(LastResponse {
                             response_id: response_id.clone(),
-                            items_added: std::mem::take(&mut items_added),
+                            item_sha256,
                         });
                     }
                     if tx_event

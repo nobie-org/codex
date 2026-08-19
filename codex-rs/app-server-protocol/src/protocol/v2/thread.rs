@@ -663,13 +663,24 @@ pub struct ThreadArchiveParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadArchiveResponse {}
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct ThreadBootstrapIdentityInstallParams {
     pub thread_id: String,
     pub operation_id: String,
     pub envelope: String,
+}
+
+impl std::fmt::Debug for ThreadBootstrapIdentityInstallParams {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ThreadBootstrapIdentityInstallParams")
+            .field("thread_id", &self.thread_id)
+            .field("operation_id", &self.operation_id)
+            .field("envelope_bytes", &self.envelope.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

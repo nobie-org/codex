@@ -322,6 +322,10 @@ async fn trace_request_excludes_bootstrap_identity_for_responses_and_responses_l
         }),
         ..Default::default()
     };
+    assert!(
+        !format!("{prompt:?}").contains(CANARY),
+        "prompt debug output must redact provider instructions"
+    );
 
     for use_responses_lite in [false, true] {
         let mut model_info = test_model_info();
@@ -355,6 +359,29 @@ async fn trace_request_excludes_bootstrap_identity_for_responses_and_responses_l
         assert!(provider_json.contains(CANARY));
         assert!(!trace_json.contains(CANARY));
         assert!(trace_json.contains("ordinary"));
+
+        // This is the exact state retained after the first websocket request and
+        // transferred into ModelClient's cross-turn cache on session drop.
+        let comparison = super::WebsocketRequestComparison::from_redacted_request(&trace_request)
+            .expect("trace-safe websocket request comparison");
+        let mut model_client_session = client.new_session();
+        model_client_session
+            .websocket_session
+            .last_request_comparison = Some(comparison);
+        drop(model_client_session);
+        let cached_debug = {
+            let cached = client
+                .state
+                .cached_websocket_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            format!("{cached:?}")
+        };
+        assert!(
+            !cached_debug.contains(CANARY),
+            "post-request websocket cache/debug leaked identity; lite={use_responses_lite}"
+        );
+        client.invalidate_cached_websocket_session();
     }
 }
 
@@ -721,6 +748,32 @@ async fn response_stream_records_last_model_feedback_ids() {
         tags.get("last_model_response_id").map(String::as_str),
         Some("\"resp-123\"")
     );
+}
+
+#[tokio::test]
+async fn completed_response_cache_retains_only_item_fingerprints() {
+    const CANARY: &str = "provider-output-cache-canary";
+    let item = output_message("item-1", CANARY);
+    let api_stream = futures::stream::iter([
+        Ok(ResponseEvent::OutputItemDone(item)),
+        Ok(ResponseEvent::Completed {
+            response_id: "resp-123".to_string(),
+            token_usage: None,
+            end_turn: Some(true),
+        }),
+    ]);
+    let (mut stream, last_response_rx) = super::map_response_events(
+        /*upstream_request_id*/ None,
+        api_stream,
+        test_session_telemetry(),
+        InferenceTraceAttempt::disabled(),
+        test_model_provider(),
+    );
+
+    while stream.next().await.is_some() {}
+    let last_response = last_response_rx.await.expect("completed response cache");
+    assert_eq!(last_response.item_sha256.len(), 1);
+    assert!(!format!("{last_response:?}").contains(CANARY));
 }
 
 #[tokio::test]

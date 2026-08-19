@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// API request payload for a single model turn
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Prompt {
     /// Conversation context input items.
     pub input: Vec<ResponseItem>,
@@ -40,6 +40,27 @@ pub struct Prompt {
 
     /// Whether the Responses API should strictly validate `output_schema`.
     pub output_schema_strict: bool,
+}
+
+impl std::fmt::Debug for Prompt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Prompt")
+            .field("input_items", &self.input.len())
+            .field("tools", &self.tools.len())
+            .field("parallel_tool_calls", &self.parallel_tool_calls)
+            .field(
+                "base_instructions_bytes",
+                &self.base_instructions.text.len(),
+            )
+            .field(
+                "has_trace_base_instructions",
+                &self.trace_base_instructions.is_some(),
+            )
+            .field("has_output_schema", &self.output_schema.is_some())
+            .field("output_schema_strict", &self.output_schema_strict)
+            .finish()
+    }
 }
 
 impl Default for Prompt {
